@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -250,6 +251,13 @@ function add(name, value) { rows.push(name + '=' + value); }
 add('dsh_home', dshHome);
 add('permission', process.env.DSH_PERMISSION_MODE || '');
 add('path', process.env.PATH || '');
+add('wayland_display', process.env.WAYLAND_DISPLAY || '');
+add('xdg_runtime_dir', process.env.XDG_RUNTIME_DIR || '');
+add('wayland_socket_visible', (
+  process.env.XDG_RUNTIME_DIR
+  && process.env.WAYLAND_DISPLAY
+  && fs.existsSync(path.join(process.env.XDG_RUNTIME_DIR, process.env.WAYLAND_DISPLAY))
+) ? '1' : '0');
 add('api_key_forwarded', process.env.DEEPSEEK_API_KEY === '__API_CANARY__' ? '1' : '0');
 add('unrelated_forwarded', Object.prototype.hasOwnProperty.call(process.env, 'UNRELATED_SECRET') ? '1' : '0');
 add('allowed_seed_visible', fs.existsSync(path.join(dshHome, 'AGENTS.md')) ? '1' : '0');
@@ -653,6 +661,54 @@ fn fixture_dsh_gets_node_dsh_and_rust_on_path() {
     assert!(
         entries.contains(&PathBuf::from("/usr/bin")),
         "base sandbox PATH missing from DSH PATH: {sandbox_path}"
+    );
+}
+
+#[test]
+fn dsh_receives_graphics_display_environment_and_socket() {
+    if skip_if_unavailable(
+        "dsh_receives_graphics_display_environment_and_socket",
+        false,
+    ) {
+        return;
+    }
+    let environment = TestEnv::new("fixture-dsh-graphics");
+    environment.populate_host_fixture();
+    let api_canary = "not-a-real-dsh-key";
+    let fake_bin = install_fixture_dsh(&environment, api_canary, false);
+    let path = fake_path(&fake_bin, &environment.host_path);
+
+    let runtime = environment.root.join("runtime");
+    fs::create_dir_all(&runtime).expect("create fixture runtime dir");
+    let socket = runtime.join("wayland-test");
+    let _listener = UnixListener::bind(&socket).expect("bind fixture Wayland socket");
+
+    let output = environment
+        .command(&["--graphics", "dsh"])
+        .env("PATH", path)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .output()
+        .expect("run fixture DSH with graphics");
+    assert!(
+        output.status.success(),
+        "fixture DSH with graphics failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (fields, arguments) = read_report(&environment.workspace.join("report.txt"));
+    assert_eq!(arguments, ["--profile", "web", "--port", "0", "--no-open"]);
+    assert_eq!(
+        fields.get("wayland_display").map(String::as_str),
+        Some("wayland-test")
+    );
+    assert_eq!(
+        fields.get("xdg_runtime_dir").map(String::as_str),
+        Some(runtime.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        fields.get("wayland_socket_visible").map(String::as_str),
+        Some("1")
     );
 }
 

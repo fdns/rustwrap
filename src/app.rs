@@ -5,7 +5,8 @@ use crate::host;
 use crate::host::paths::compose_sandbox_path;
 use crate::launch;
 use crate::sandbox::{BackendRegistry, PreparedLaunch};
-use crate::session::{self, HostEnvironment, Session, SessionContext};
+use crate::session::{self, BindMount, HostEnvironment, IpcPolicy, Session, SessionContext};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -47,6 +48,12 @@ struct PreparedRun {
     warnings: Vec<String>,
 }
 
+struct GraphicsSession {
+    environment: BTreeMap<String, OsString>,
+    mounts: Vec<BindMount>,
+    ipc_policy: IpcPolicy,
+}
+
 /// Select a backend, build the session, and prepare the launch without
 /// executing it. This is the orchestration seam used by tests. The production
 /// path collects warnings and prints them before replacing the process.
@@ -72,8 +79,10 @@ fn prepare_run_with_warnings(
         .ok_or_else(|| unknown_backend_error(&run.sandbox, registry))?;
     let mut warnings = Vec::new();
     let session = match &run.task {
-        Task::Exec { command } => prepare_exec(command, host, cwd, euid, &mut warnings)?,
-        Task::Dsh { args } => prepare_dsh(args, host, cwd, euid, &mut warnings)?,
+        Task::Exec { command } => {
+            prepare_exec(command, run.graphics, host, cwd, euid, &mut warnings)?
+        }
+        Task::Dsh { args } => prepare_dsh(args, run.graphics, host, cwd, euid, &mut warnings)?,
     };
     let launch = backend.prepare(&session)?;
     Ok(PreparedRun { launch, warnings })
@@ -81,12 +90,18 @@ fn prepare_run_with_warnings(
 
 fn prepare_exec(
     command: &[OsString],
+    graphics_requested: bool,
     host: &HostEnvironment,
     cwd: &Path,
     euid: u32,
     warnings: &mut Vec<String>,
 ) -> Result<Session, Error> {
     let context = SessionContext::prepare(cwd, host, euid)?;
+    let GraphicsSession {
+        environment: graphics_environment,
+        mounts: graphics_mounts,
+        ipc_policy,
+    } = request_graphics(graphics_requested, host, &context, warnings)?;
     let rust = host::rust::provision(host, &context);
     let (mut environment, path_entries, mounts, rust_warnings) = rust.into_parts();
     warnings.extend(rust_warnings);
@@ -98,12 +113,17 @@ fn prepare_exec(
         .unwrap_or_default();
     let path = compose_sandbox_path(&base_path, &path_entries)?;
     environment.insert("PATH".to_owned(), path);
+    environment.extend(graphics_environment);
 
-    context.into_session(command.to_vec(), environment, mounts)
+    let mut mounts = mounts;
+    mounts.extend(graphics_mounts);
+
+    context.into_session_with_ipc(command.to_vec(), environment, mounts, ipc_policy)
 }
 
 fn prepare_dsh(
     args: &[OsString],
+    graphics_requested: bool,
     host: &HostEnvironment,
     cwd: &Path,
     euid: u32,
@@ -112,6 +132,11 @@ fn prepare_dsh(
     let context = SessionContext::prepare(cwd, host, euid)?;
     let plan = agent::dsh::plan(args, &context, host);
     let (dsh_args, plan_environment, state_home) = plan.into_parts();
+    let GraphicsSession {
+        environment: graphics_environment,
+        mounts: graphics_mounts,
+        ipc_policy,
+    } = request_graphics(graphics_requested, host, &context, warnings)?;
 
     let runtime = host::dsh::resolve_runtime(host, &context)?;
     let (mut command, runtime_environment, mut mounts, dsh_path_entries) = runtime.into_parts();
@@ -139,6 +164,7 @@ fn prepare_dsh(
     let mut environment = plan_environment;
     environment.extend(runtime_environment);
     environment.extend(rust_environment);
+    environment.extend(graphics_environment);
 
     let base_path = context
         .environment()
@@ -150,7 +176,31 @@ fn prepare_dsh(
     let path = compose_sandbox_path(&base_path, &path_additions)?;
     environment.insert("PATH".to_owned(), path);
 
-    context.into_session(command, environment, mounts)
+    mounts.extend(graphics_mounts);
+    context.into_session_with_ipc(command, environment, mounts, ipc_policy)
+}
+
+fn request_graphics(
+    requested: bool,
+    host: &HostEnvironment,
+    context: &SessionContext,
+    warnings: &mut Vec<String>,
+) -> Result<GraphicsSession, Error> {
+    if !requested {
+        return Ok(GraphicsSession {
+            environment: BTreeMap::new(),
+            mounts: Vec::new(),
+            ipc_policy: IpcPolicy::Private,
+        });
+    }
+    let (environment, mounts, ipc_policy, graphics_warnings) =
+        host::graphics::provision(host, context)?.into_parts();
+    warnings.extend(graphics_warnings);
+    Ok(GraphicsSession {
+        environment,
+        mounts,
+        ipc_policy,
+    })
 }
 
 fn unknown_backend_error(name: &str, registry: &BackendRegistry) -> Error {

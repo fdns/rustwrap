@@ -7,11 +7,12 @@ pub const HELP: &str = "\
 rustwrap - run an AI agent or command in a sandbox
 
 USAGE:
-    rustwrap [--sandbox bwrap] dsh [PROFILE] [ARGS...]
-    rustwrap [--sandbox bwrap] exec [--] COMMAND [ARGS...]
+    rustwrap [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
+    rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
 
 OPTIONS:
     --sandbox <NAME>   Sandbox backend to use (default: bwrap)
+    --graphics         Expose host GPU and display resources (X11, Wayland)
     -h, --help         Print this help
     -V, --version      Print the version
 
@@ -20,6 +21,12 @@ DSH:
     is used and --port 0 and --no-open are added unless supplied. A leading
     profile name and all other DSH arguments are passed through to DSH.
     The Web URL is printed by DSH and can be opened in the host browser.
+
+GRAPHICS:
+    Graphics access is off by default. --graphics exposes available GPU
+    devices and the current host display. X11 also shares the host IPC
+    namespace, which is required for MIT-SHM. Wayland, GPU-only, and all
+    default sessions keep IPC private.
 
 WORKSPACE:
     The current directory is the sandbox workspace and must be a project
@@ -41,6 +48,7 @@ pub enum Parsed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunCommand {
     pub sandbox: String,
+    pub graphics: bool,
     pub task: Task,
 }
 
@@ -62,6 +70,7 @@ where
     }
 
     let mut sandbox: Option<String> = None;
+    let mut graphics = false;
     let mut index = 1;
     while index < args.len() {
         let argument = &args[index];
@@ -83,6 +92,7 @@ where
             }
             return Ok(Parsed::Run(RunCommand {
                 sandbox: sandbox.unwrap_or_else(|| DEFAULT_SANDBOX.to_owned()),
+                graphics,
                 task: Task::Exec { command },
             }));
         }
@@ -90,10 +100,20 @@ where
         if argument == "dsh" {
             return Ok(Parsed::Run(RunCommand {
                 sandbox: sandbox.unwrap_or_else(|| DEFAULT_SANDBOX.to_owned()),
+                graphics,
                 task: Task::Dsh {
                     args: args[index + 1..].to_vec(),
                 },
             }));
+        }
+
+        if argument == "--graphics" {
+            if graphics {
+                return Err(Error::usage("'--graphics' may be given only once"));
+            }
+            graphics = true;
+            index += 1;
+            continue;
         }
 
         if argument == "--sandbox" {
@@ -145,8 +165,8 @@ where
     }
 
     Err(Error::usage(
-        "missing command; expected 'rustwrap [--sandbox bwrap] dsh [ARGS...]' or 'rustwrap \
-         [--sandbox bwrap] exec [--] COMMAND [ARGS...]'",
+        "missing command; expected 'rustwrap [--sandbox bwrap] [--graphics] dsh [ARGS...]' or \
+         'rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]'",
     ))
 }
 
@@ -169,12 +189,45 @@ mod tests {
     fn defaults_to_bubblewrap() {
         let command = run(&["rustwrap", "exec", "printf", "%s", "hello"]);
         assert_eq!(command.sandbox, "bwrap");
+        assert!(!command.graphics);
         assert_eq!(
             command.task,
             Task::Exec {
                 command: ["printf", "%s", "hello"].map(OsString::from).to_vec(),
             }
         );
+    }
+
+    #[test]
+    fn graphics_is_opt_in_and_not_forwarded_to_dsh() {
+        let command = run(&["rustwrap", "--graphics", "exec", "true"]);
+        assert!(command.graphics);
+        assert_eq!(
+            command.task,
+            Task::Exec {
+                command: vec![OsString::from("true")],
+            }
+        );
+
+        let command = run(&["rustwrap", "--sandbox", "bwrap", "--graphics", "dsh"]);
+        assert!(command.graphics);
+        assert_eq!(command.task, Task::Dsh { args: Vec::new() });
+
+        let command = run(&["rustwrap", "dsh", "--graphics"]);
+        assert!(!command.graphics);
+        assert_eq!(
+            command.task,
+            Task::Dsh {
+                args: vec![OsString::from("--graphics")],
+            }
+        );
+
+        let help = match parse_strs(&["rustwrap", "--help"]).unwrap() {
+            Parsed::Help => HELP,
+            other => panic!("expected help, got {other:?}"),
+        };
+        assert!(help.contains("--graphics"));
+        assert!(parse_strs(&["rustwrap", "--graphics", "--graphics", "exec", "true"]).is_err());
     }
 
     #[test]
@@ -282,6 +335,7 @@ mod tests {
             parse_strs(&["rustwrap", "--sandbox", "bwrap", "dsh", "--version"]).unwrap(),
             Parsed::Run(RunCommand {
                 sandbox: "bwrap".to_owned(),
+                graphics: false,
                 task: Task::Dsh {
                     args: vec!["--version".into()],
                 },

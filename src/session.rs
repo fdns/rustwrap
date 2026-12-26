@@ -2,6 +2,7 @@ use crate::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 /// The PATH exposed inside the sandbox. It is fixed rather than inherited from
@@ -10,6 +11,13 @@ use std::path::{Component, Path, PathBuf};
 pub const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 const TERM_MAX_LENGTH: usize = 64;
+
+/// Paths owned by the sandbox backend. Ordinary and display-socket mounts may
+/// not target these. Graphics device and sysfs mounts are explicit kinds with
+/// their own narrower allowlists.
+pub(crate) const SANDBOX_RESERVED_ROOTS: &[&str] = &[
+    "/usr", "/etc", "/proc", "/dev", "/sys", "/bin", "/sbin", "/lib", "/lib64",
+];
 
 /// Host directories that are always refused as a workspace, including their
 /// descendants. `/tmp` and `/home` are handled separately because their
@@ -82,6 +90,10 @@ pub struct HostEnvironment {
     pub dsh_agents_home: Option<OsString>,
     pub cargo_home: Option<OsString>,
     pub rustup_home: Option<OsString>,
+    pub display: Option<OsString>,
+    pub wayland_display: Option<OsString>,
+    pub xauthority: Option<OsString>,
+    pub xdg_runtime_dir: Option<OsString>,
     /// DSH-relevant environment variables that may be forwarded. These can
     /// contain secrets, so this type intentionally does not implement Debug.
     pub dsh_env: BTreeMap<String, OsString>,
@@ -114,6 +126,10 @@ impl HostEnvironment {
             dsh_agents_home: non_empty(get("DSH_AGENTS_HOME")),
             cargo_home: non_empty(get("CARGO_HOME")),
             rustup_home: non_empty(get("RUSTUP_HOME")),
+            display: non_empty(get("DISPLAY")),
+            wayland_display: non_empty(get("WAYLAND_DISPLAY")),
+            xauthority: non_empty(get("XAUTHORITY")),
+            xdg_runtime_dir: non_empty(get("XDG_RUNTIME_DIR")),
             dsh_env: forwarded,
         }
     }
@@ -126,28 +142,72 @@ pub enum MountAccess {
     ReadWrite,
 }
 
+/// How a host path is exposed inside the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountKind {
+    /// Ordinary runtime, configuration, or state file/directory access.
+    Path,
+    /// A character device or device node exposed with dev-bind semantics.
+    Device,
+    /// A Unix socket exposed read-only at its original display path.
+    Socket,
+    /// The narrow read-only sysfs view used for GPU discovery.
+    KernelFs,
+}
+
+/// Namespace sharing policy for a resolved session. IPC is private by default;
+/// only X11 may request the host IPC namespace for MIT-SHM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IpcPolicy {
+    #[default]
+    Private,
+    SharedForX11,
+}
+
 /// A host path that a resolved launch needs inside the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindMount {
     source: PathBuf,
     target: PathBuf,
     access: MountAccess,
+    kind: MountKind,
 }
 
 impl BindMount {
     pub fn read_only(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
-        Self {
-            source: source.into(),
-            target: target.into(),
-            access: MountAccess::ReadOnly,
-        }
+        Self::new(source, target, MountAccess::ReadOnly, MountKind::Path)
     }
 
     pub fn read_write(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self::new(source, target, MountAccess::ReadWrite, MountKind::Path)
+    }
+
+    /// A device node exposed with dev-bind semantics.
+    pub fn device(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self::new(source, target, MountAccess::ReadWrite, MountKind::Device)
+    }
+
+    /// A Unix socket exposed read-only at its original path.
+    pub fn socket(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self::new(source, target, MountAccess::ReadOnly, MountKind::Socket)
+    }
+
+    /// The host sysfs tree, read-only, for GPU/device discovery.
+    pub fn kernel_read_only(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self::new(source, target, MountAccess::ReadOnly, MountKind::KernelFs)
+    }
+
+    fn new(
+        source: impl Into<PathBuf>,
+        target: impl Into<PathBuf>,
+        access: MountAccess,
+        kind: MountKind,
+    ) -> Self {
         Self {
             source: source.into(),
             target: target.into(),
-            access: MountAccess::ReadWrite,
+            access,
+            kind,
         }
     }
 
@@ -161,6 +221,10 @@ impl BindMount {
 
     pub fn access(&self) -> MountAccess {
         self.access
+    }
+
+    pub fn kind(&self) -> MountKind {
+        self.kind
     }
 }
 
@@ -268,7 +332,19 @@ impl SessionContext {
         self,
         command: Vec<OsString>,
         environment_additions: BTreeMap<String, OsString>,
+        mounts: Vec<BindMount>,
+    ) -> Result<Session, Error> {
+        self.into_session_with_ipc(command, environment_additions, mounts, IpcPolicy::Private)
+    }
+
+    /// Build a resolved launch with an explicit IPC policy. Only host graphics
+    /// provisioning may select [`IpcPolicy::SharedForX11`].
+    pub fn into_session_with_ipc(
+        self,
+        command: Vec<OsString>,
+        environment_additions: BTreeMap<String, OsString>,
         mut mounts: Vec<BindMount>,
+        ipc_policy: IpcPolicy,
     ) -> Result<Session, Error> {
         if command.is_empty() || command[0].is_empty() {
             return Err(Error::usage("no command was given"));
@@ -291,6 +367,7 @@ impl SessionContext {
             command,
             environment,
             mounts,
+            ipc_policy,
         })
     }
 }
@@ -304,6 +381,7 @@ pub struct Session {
     command: Vec<OsString>,
     environment: BTreeMap<String, OsString>,
     mounts: Vec<BindMount>,
+    ipc_policy: IpcPolicy,
 }
 
 impl Session {
@@ -339,6 +417,10 @@ impl Session {
 
     pub fn mounts(&self) -> &[BindMount] {
         &self.mounts
+    }
+
+    pub fn ipc_policy(&self) -> IpcPolicy {
+        self.ipc_policy
     }
 }
 
@@ -463,12 +545,6 @@ fn validate_mounts(workspace: &Path, home: &Path, mounts: &mut [BindMount]) -> R
                 source.display()
             ))
         })?;
-        if !metadata.is_dir() && !metadata.is_file() {
-            return Err(Error::refused(format!(
-                "mount source '{}' must be a regular file or directory",
-                source.display()
-            )));
-        }
 
         let target = &mount.target;
         if target == Path::new("/") {
@@ -497,6 +573,89 @@ fn validate_mounts(workspace: &Path, home: &Path, mounts: &mut [BindMount]) -> R
             )));
         }
 
+        match mount.kind {
+            MountKind::Path => {
+                if !metadata.is_dir() && !metadata.is_file() {
+                    return Err(Error::refused(format!(
+                        "mount source '{}' must be a regular file or directory",
+                        source.display()
+                    )));
+                }
+            }
+            MountKind::Device => {
+                if mount.access != MountAccess::ReadWrite {
+                    return Err(Error::refused(format!(
+                        "device mount '{}' must use read-write device access",
+                        target.display()
+                    )));
+                }
+                if !metadata.file_type().is_char_device() {
+                    return Err(Error::refused(format!(
+                        "device mount source '{}' is not a character device",
+                        source.display()
+                    )));
+                }
+                if !is_graphics_device_target(target) {
+                    return Err(Error::refused(format!(
+                        "device mount target '{}' is not an approved GPU device node",
+                        target.display()
+                    )));
+                }
+            }
+            MountKind::Socket => {
+                if mount.access != MountAccess::ReadOnly {
+                    return Err(Error::refused(format!(
+                        "display socket '{}' must be exposed read-only",
+                        target.display()
+                    )));
+                }
+                if !metadata.file_type().is_socket() {
+                    return Err(Error::refused(format!(
+                        "socket mount source '{}' is not a Unix socket",
+                        source.display()
+                    )));
+                }
+                if target == Path::new("/tmp")
+                    || SANDBOX_RESERVED_ROOTS
+                        .iter()
+                        .any(|root| target.starts_with(root))
+                {
+                    return Err(Error::refused(format!(
+                        "socket mount target '{}' is not an approved display socket path",
+                        target.display()
+                    )));
+                }
+                if target_is_non_socket_or_missing(target)? {
+                    return Err(Error::refused(format!(
+                        "socket mount target '{}' is a directory or non-socket file on the host",
+                        target.display()
+                    )));
+                }
+            }
+            MountKind::KernelFs => {
+                if mount.access != MountAccess::ReadOnly {
+                    return Err(Error::refused(format!(
+                        "sysfs mount '{}' must be read-only",
+                        target.display()
+                    )));
+                }
+                if target != Path::new("/sys") || source != Path::new("/sys") {
+                    return Err(Error::refused(format!(
+                        "kernel filesystem mount must expose only the host /sys tree read-only \
+                         (got '{}' -> '{}')",
+                        source.display(),
+                        target.display()
+                    )));
+                }
+                if !metadata.is_dir() {
+                    return Err(Error::refused(format!(
+                        "sysfs source '{}' is not a directory",
+                        source.display()
+                    )));
+                }
+            }
+        }
+
         mount.source = source;
     }
 
@@ -508,6 +667,50 @@ fn validate_mounts(workspace: &Path, home: &Path, mounts: &mut [BindMount]) -> R
             .then_with(|| left.target.cmp(&right.target))
     });
     Ok(())
+}
+
+/// The only host device nodes graphics provisioning may expose. Device mounts
+/// are read-write, so this list is deliberately much narrower than all of
+/// `/dev`.
+pub(crate) fn is_graphics_device_target(target: &Path) -> bool {
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    let Some(name) = target.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if parent == Path::new("/dev/dri") {
+        return has_numeric_suffix(name, "card")
+            || has_numeric_suffix(name, "renderD")
+            || has_numeric_suffix(name, "controlD");
+    }
+    if parent == Path::new("/dev/nvidia-caps") {
+        return has_numeric_suffix(name, "nvidia-cap");
+    }
+    if parent != Path::new("/dev") {
+        return false;
+    }
+    matches!(
+        name,
+        "nvidiactl" | "nvidia-modeset" | "nvidia-uvm" | "nvidia-uvm-tools"
+    ) || has_numeric_suffix(name, "nvidia")
+}
+
+fn has_numeric_suffix(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn target_is_non_socket_or_missing(target: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) => Ok(!metadata.file_type().is_socket()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::refused(format!(
+            "cannot inspect display socket target '{}': {error}",
+            target.display()
+        ))),
+    }
 }
 
 fn is_clean_absolute(path: &Path) -> bool {
@@ -797,6 +1000,10 @@ mod tests {
             ("DSH_AGENTS_HOME", "/home/test/.agents"),
             ("CARGO_HOME", "/home/test/.cargo"),
             ("RUSTUP_HOME", "/home/test/.rustup"),
+            ("DISPLAY", ":99"),
+            ("WAYLAND_DISPLAY", "wayland-test"),
+            ("XAUTHORITY", "/run/user/1000/xauth-test"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
             ("DEEPSEEK_API_KEY", "secret-key"),
             ("DEEPSEEK_BASE_URL", "https://api.invalid"),
             ("HTTPS_PROXY", "http://proxy.invalid"),
@@ -831,6 +1038,19 @@ mod tests {
         assert_eq!(
             host.rustup_home.as_deref(),
             Some(OsStr::new("/home/test/.rustup"))
+        );
+        assert_eq!(host.display.as_deref(), Some(OsStr::new(":99")));
+        assert_eq!(
+            host.wayland_display.as_deref(),
+            Some(OsStr::new("wayland-test"))
+        );
+        assert_eq!(
+            host.xauthority.as_deref(),
+            Some(OsStr::new("/run/user/1000/xauth-test"))
+        );
+        assert_eq!(
+            host.xdg_runtime_dir.as_deref(),
+            Some(OsStr::new("/run/user/1000"))
         );
         assert_eq!(host.dsh_env.len(), 5);
         assert_eq!(host.dsh_env.get("DEEPSEEK_API_KEY").unwrap(), "secret-key");
@@ -908,6 +1128,117 @@ mod tests {
         );
         assert_eq!(session.environment().get("PATH").unwrap(), SANDBOX_PATH);
         assert_eq!(session.command(), ["node", "entry.js"].map(OsString::from));
+    }
+
+    #[test]
+    fn base_sessions_do_not_forward_display_environment() {
+        let directory = TestDir::new("session-display-env");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let mut host = host_environment(&home);
+        host.display = Some(OsString::from(":99"));
+        host.wayland_display = Some(OsString::from("wayland-test"));
+        host.xauthority = Some(OsString::from("/run/user/1000/xauth-test"));
+        host.xdg_runtime_dir = Some(OsString::from("/run/user/1000"));
+
+        let session = Session::prepare(vec![OsString::from("true")], &workspace, &host, 1000)
+            .expect("session should be built");
+        for name in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_RUNTIME_DIR",
+        ] {
+            assert!(
+                !session.environment().contains_key(name),
+                "{name} leaked without --graphics"
+            );
+        }
+    }
+
+    #[test]
+    fn private_ipc_is_the_default_and_can_be_selected_explicitly() {
+        let directory = TestDir::new("session-ipc");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let host = host_environment(&home);
+        let context = SessionContext::prepare(&workspace, &host, 1000).unwrap();
+        let session = context
+            .clone()
+            .into_session(vec![OsString::from("true")], BTreeMap::new(), Vec::new())
+            .unwrap();
+        assert_eq!(session.ipc_policy(), IpcPolicy::Private);
+
+        let session = context
+            .into_session_with_ipc(
+                vec![OsString::from("true")],
+                BTreeMap::new(),
+                Vec::new(),
+                IpcPolicy::SharedForX11,
+            )
+            .unwrap();
+        assert_eq!(session.ipc_policy(), IpcPolicy::SharedForX11);
+    }
+
+    #[test]
+    fn typed_graphics_mounts_are_checked_by_source_and_target() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = TestDir::new("session-graphics-mounts");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let host = host_environment(&home);
+        let socket_path = directory.path().join("display.sock");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+
+        let accepts = |mount: BindMount| {
+            SessionContext::prepare(&workspace, &host, 1000)
+                .unwrap()
+                .into_session(vec![OsString::from("true")], BTreeMap::new(), vec![mount])
+                .is_ok()
+        };
+
+        assert!(accepts(BindMount::device("/dev/null", "/dev/dri/card0")));
+        assert!(accepts(BindMount::device(
+            "/dev/null",
+            "/dev/nvidia-caps/nvidia-cap1"
+        )));
+        assert!(accepts(BindMount::socket(&socket_path, &socket_path)));
+        if Path::new("/sys").is_dir() {
+            assert!(accepts(BindMount::kernel_read_only("/sys", "/sys")));
+        }
+
+        for mount in [
+            BindMount::device("/dev/null", "/dev/shm/evil"),
+            BindMount::device("/dev/null", "/dev/input/event0"),
+            BindMount::device("/dev/null", "/dev/dri"),
+            BindMount::device("/dev/null", "/dev/null"),
+            BindMount::device("/etc/hosts", "/dev/dri/card0"),
+            BindMount::socket(&socket_path, Path::new("/run")),
+            BindMount::socket(&socket_path, Path::new("/dev/shm/socket")),
+            BindMount::socket("/etc/hosts", "/tmp/.X11-unix/X9"),
+            BindMount::kernel_read_only("/etc", "/sys"),
+            BindMount::kernel_read_only("/sys", "/sys/class"),
+        ] {
+            assert!(!accepts(mount), "unsafe graphics mount should be rejected");
+        }
+
+        let rejected = SessionContext::prepare(&workspace, &host, 1000)
+            .unwrap()
+            .into_session(
+                vec![OsString::from("true")],
+                BTreeMap::new(),
+                vec![BindMount::new(
+                    "/dev/null",
+                    "/dev/nvidia0",
+                    MountAccess::ReadOnly,
+                    MountKind::Device,
+                )],
+            );
+        assert!(
+            rejected.is_err(),
+            "read-only device mounts must be rejected"
+        );
     }
 
     #[test]

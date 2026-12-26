@@ -1,6 +1,9 @@
 use crate::error::Error;
 use crate::sandbox::{PreparedLaunch, SandboxBackend};
-use crate::session::{BindMount, MountAccess, Session};
+use crate::session::{
+    BindMount, IpcPolicy, MountAccess, MountKind, SANDBOX_RESERVED_ROOTS, Session,
+    is_graphics_device_target,
+};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -10,9 +13,6 @@ use std::process::Command;
 
 const BWRAP: &str = "bwrap";
 const MERGED_ROOTS: &[&str] = &["/bin", "/sbin", "/lib", "/lib64"];
-const MANAGED_ROOTS: &[&str] = &[
-    "/usr", "/etc", "/proc", "/dev", "/sys", "/bin", "/sbin", "/lib", "/lib64",
-];
 
 // The only /etc material copied into the synthetic root. These files are what
 // the dynamic loader, NSS/DNS, and a minimal shell need. Private key
@@ -44,6 +44,10 @@ const OPTIONAL_ETC_PATHS: &[&str] = &[
     "etc/pki/ca-trust",
     "etc/pki/tls/certs",
     "etc/pki/tls/cert.pem",
+    "etc/fonts",
+    "etc/drirc",
+    "etc/vulkan",
+    "etc/X11",
 ];
 
 /// Bubblewrap implementation of the sandbox backend.
@@ -87,9 +91,11 @@ impl SandboxBackend for BubblewrapBackend {
             "--unshare-pid",
             "--unshare-uts",
             "--unshare-cgroup-try",
-            "--unshare-ipc",
             "--die-with-parent",
         ]);
+        if session.ipc_policy() == IpcPolicy::Private {
+            command.arg("--unshare-ipc");
+        }
 
         add_root_mounts(&mut command)?;
 
@@ -135,9 +141,13 @@ fn add_extra_mounts(command: &mut Command, session: &Session) -> Result<(), Erro
 
     for mount in mounts {
         validate_extra_mount_target(&mount, session)?;
-        let flag = match mount.access() {
-            MountAccess::ReadOnly => "--ro-bind",
-            MountAccess::ReadWrite => "--bind",
+        let flag = match mount.kind() {
+            MountKind::Path => match mount.access() {
+                MountAccess::ReadOnly => "--ro-bind",
+                MountAccess::ReadWrite => "--bind",
+            },
+            MountKind::Device => "--dev-bind",
+            MountKind::Socket | MountKind::KernelFs => "--ro-bind",
         };
         command.arg(flag).arg(mount.source()).arg(mount.target());
     }
@@ -146,6 +156,28 @@ fn add_extra_mounts(command: &mut Command, session: &Session) -> Result<(), Erro
 
 fn validate_extra_mount_target(mount: &BindMount, session: &Session) -> Result<(), Error> {
     let target = mount.target();
+    match mount.kind() {
+        MountKind::Device => {
+            if is_graphics_device_target(target) {
+                return validate_not_home_or_workspace(mount, session);
+            }
+            return Err(Error::backend(format!(
+                "device mount target '{}' is not an approved GPU device node",
+                target.display()
+            )));
+        }
+        MountKind::KernelFs => {
+            if target == Path::new("/sys") && mount.source() == Path::new("/sys") {
+                return validate_not_home_or_workspace(mount, session);
+            }
+            return Err(Error::backend(format!(
+                "kernel filesystem mount must expose only '/sys' to '/sys' (got '{}' -> '{}')",
+                mount.source().display(),
+                target.display(),
+            )));
+        }
+        MountKind::Path | MountKind::Socket => {}
+    }
     // /tmp is a private tmpfs created before extra mounts. Bind mounts just
     // below it are intentional, but replacing /tmp itself would expose a host
     // directory as the sandbox temp directory.
@@ -154,7 +186,7 @@ fn validate_extra_mount_target(mount: &BindMount, session: &Session) -> Result<(
             "extra mount target '/tmp' would replace the private sandbox /tmp",
         ));
     }
-    for root in MANAGED_ROOTS {
+    for root in SANDBOX_RESERVED_ROOTS {
         let root = Path::new(root);
         if target == root || target.starts_with(root) {
             return Err(Error::backend(format!(
@@ -164,6 +196,11 @@ fn validate_extra_mount_target(mount: &BindMount, session: &Session) -> Result<(
             )));
         }
     }
+    validate_not_home_or_workspace(mount, session)
+}
+
+fn validate_not_home_or_workspace(mount: &BindMount, session: &Session) -> Result<(), Error> {
+    let target = mount.target();
     if target == session.home()
         || session.home().starts_with(target)
         || target.starts_with(session.workspace())
@@ -339,7 +376,7 @@ fn resolve_bwrap(path: Option<&OsStr>, workspace: &Path) -> Result<PathBuf, Erro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::SessionContext;
+    use crate::session::{IpcPolicy, SessionContext};
     use crate::test_support::{TestDir, host_environment};
     use std::collections::BTreeMap;
     use std::ffi::OsString;
@@ -362,11 +399,19 @@ mod tests {
     }
 
     fn session_with_mounts(directory: &TestDir, mounts: Vec<BindMount>) -> Session {
+        session_with_mounts_and_ipc(directory, mounts, IpcPolicy::Private)
+    }
+
+    fn session_with_mounts_and_ipc(
+        directory: &TestDir,
+        mounts: Vec<BindMount>,
+        ipc_policy: IpcPolicy,
+    ) -> Session {
         let home = directory.dir("home");
         let workspace = directory.dir("workspace");
         SessionContext::prepare(&workspace, &host_environment(&home), 1000)
             .expect("context should be built")
-            .into_session(
+            .into_session_with_ipc(
                 vec![
                     OsString::from("sh"),
                     OsString::from("-c"),
@@ -374,6 +419,7 @@ mod tests {
                 ],
                 BTreeMap::new(),
                 mounts,
+                ipc_policy,
             )
             .expect("session with mounts should be built")
     }
@@ -482,6 +528,29 @@ mod tests {
             assert!(
                 !args.iter().any(|argument| argument == forbidden),
                 "{forbidden} must not be used"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_x11_ipc_omits_only_the_ipc_unshare_flag() {
+        let directory = TestDir::new("bwrap-shared-ipc");
+        let session = session_with_mounts_and_ipc(&directory, Vec::new(), IpcPolicy::SharedForX11);
+        let prepared = BubblewrapBackend::with_program("/test/bwrap")
+            .prepare(&session)
+            .expect("prepare should succeed");
+        let args = args(prepared.command());
+
+        assert!(!args.iter().any(|argument| argument == "--unshare-ipc"));
+        for flag in [
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+        ] {
+            assert!(
+                args.iter().any(|argument| argument == flag),
+                "missing {flag}"
             );
         }
     }
@@ -616,11 +685,15 @@ mod tests {
             fs::write(&path, "test").unwrap();
         }
         fs::create_dir_all(root.join("etc/ssl/certs")).unwrap();
+        fs::create_dir_all(root.join("etc/fonts")).unwrap();
+        fs::create_dir_all(root.join("etc/X11")).unwrap();
         fs::write(root.join("etc/gai.conf"), "test").unwrap();
 
         let entries = etc_mount_entries(root).unwrap();
         assert!(entries.contains(&root.join("etc/gai.conf")));
         assert!(entries.contains(&root.join("etc/ssl/certs")));
+        assert!(entries.contains(&root.join("etc/fonts")));
+        assert!(entries.contains(&root.join("etc/X11")));
         assert!(!entries.contains(&root.join("etc/terminfo")));
         for required in REQUIRED_ETC_FILES {
             assert!(entries.contains(&root.join(required)));
@@ -742,6 +815,82 @@ mod tests {
         );
         let inside_home = BindMount::read_only(&source, session.home().join("runtime"));
         assert!(validate_extra_mount_target(&inside_home, &session).is_ok());
+    }
+
+    #[test]
+    fn graphics_mounts_use_the_explicit_backend_flags() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = TestDir::new("bwrap-graphics-mounts");
+        let socket_path = directory.path().join("display.sock");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let session = session_with_mounts(
+            &directory,
+            vec![
+                BindMount::device("/dev/null", "/dev/dri/card0"),
+                BindMount::socket(&socket_path, &socket_path),
+                BindMount::kernel_read_only("/sys", "/sys"),
+            ],
+        );
+        let prepared = BubblewrapBackend::with_program("/test/bwrap")
+            .prepare(&session)
+            .expect("prepare should succeed");
+        let args = args(prepared.command());
+
+        assert!(sequence_position(&args, &["--dev-bind", "/dev/null", "/dev/dri/card0"]).is_some());
+        let socket_source = fs::canonicalize(&socket_path).unwrap();
+        let socket_source = socket_source.to_string_lossy();
+        let socket_target = socket_path.to_string_lossy();
+        assert!(
+            sequence_position(
+                &args,
+                &["--ro-bind", socket_source.as_ref(), socket_target.as_ref()]
+            )
+            .is_some()
+        );
+        assert!(sequence_position(&args, &["--ro-bind", "/sys", "/sys"]).is_some());
+        assert!(
+            !args.windows(3).any(|window| {
+                window[0] == "--bind" && window[1] == "/dev/null" && window[2] == "/dev/dri/card0"
+            }),
+            "device mounts must not use an ordinary writable bind"
+        );
+    }
+
+    #[test]
+    fn device_socket_and_sysfs_targets_stay_narrow() {
+        let directory = TestDir::new("bwrap-graphics-guards");
+        let session = session_with_mounts(&directory, Vec::new());
+
+        let allowed_device = BindMount::device("/dev/null", "/dev/dri/card0");
+        assert!(validate_extra_mount_target(&allowed_device, &session).is_ok());
+        let allowed_sysfs = BindMount::kernel_read_only("/sys", "/sys");
+        assert!(validate_extra_mount_target(&allowed_sysfs, &session).is_ok());
+
+        for target in [
+            "/dev/shm/evil",
+            "/dev/input/event0",
+            "/dev/null",
+            "/dev/dri",
+            "/dev/nvidia-caps",
+        ] {
+            let mount = BindMount::device("/dev/null", target);
+            assert!(
+                validate_extra_mount_target(&mount, &session).is_err(),
+                "device target {target} should be refused"
+            );
+        }
+        for target in ["/sys", "/sys/class", "/sys/devices"] {
+            let mount = BindMount::read_only("/tmp/source", target);
+            assert!(
+                validate_extra_mount_target(&mount, &session).is_err(),
+                "ordinary path target {target} over sysfs should be refused"
+            );
+        }
+        let socket = BindMount::socket("/tmp/source", "/dev/sock");
+        assert!(validate_extra_mount_target(&socket, &session).is_err());
+        let widened_sysfs = BindMount::kernel_read_only("/tmp/source", "/sys");
+        assert!(validate_extra_mount_target(&widened_sysfs, &session).is_err());
     }
 
     fn write_executable(path: &Path) {
