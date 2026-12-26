@@ -23,7 +23,16 @@ cargo build --release
 ./target/release/rustwrap --help
 ```
 
-Or install it into Cargo's binary directory:
+Or use the Makefile to build and install it as `rw` into `~/.local/bin`:
+
+```sh
+make install
+rw --help
+```
+
+`PREFIX` defaults to `~/.local` (so no elevated privileges are needed), and `BIN` defaults to `rw`. Override them if needed, for example `sudo make install PREFIX=/usr/local BIN=rustwrap`.
+
+Alternatively, install it into Cargo's binary directory:
 
 ```sh
 cargo install --locked --path .
