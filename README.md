@@ -4,7 +4,7 @@ rustwrap runs AI coding agents — currently DeepSeek Harness (DSH) — and arbi
 
 rustwrap is Linux-only. Bubblewrap is the only implemented sandbox backend; Docker and macOS Seatbelt are not implemented, although the backend boundary is isolated so they can be added later.
 
-> **Status:** 0.1.0, early development. rustwrap is a namespace-based filesystem/process sandbox, not a virtual machine and not a network sandbox. Read [Security model](#security-model) before running an untrusted agent.
+> **Status:** early development. rustwrap is a namespace-based filesystem/process sandbox, not a virtual machine and not a network sandbox. Read [Security model](#security-model) before running an untrusted agent.
 
 ## Requirements
 
@@ -39,6 +39,10 @@ cargo install --locked --path .
 ```
 
 No Docker daemon is needed.
+
+## Releases
+
+GitHub Releases provide statically linked Linux binaries for x86_64 and aarch64 (`rw-linux-x86_64` and `rw-linux-aarch64`). On each push to `main`, CI runs the tests and publishes a release for the Cargo package version. If that version is already tagged, CI bumps the patch version in `Cargo.toml` and `Cargo.lock` and commits the bump to `main` with `[skip ci]` before building and tagging. The binaries are built with musl and need no Rust toolchain or system libraries at runtime.
 
 ## Quick start
 

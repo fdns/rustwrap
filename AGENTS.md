@@ -132,3 +132,7 @@ Treat these as the project's security contract:
 ## Git
 
 Make one focused commit per completed step or logical change. Do not mix unrelated work. The integrator commits completed work after review; delegated implementation agents leave commits to the integrator unless explicitly told to commit. Never rewrite shared history or discard someone else's changes. Do not commit build output or temporary fixtures.
+
+## CI and releases
+
+`.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked` on pushes to `main` and on pull requests. On a successful `main` push, the release job uses `.github/scripts/next-version.py` to tag the current `Cargo.toml` version when it is untagged or bump the patch version when the current version is already tagged at an earlier commit. It commits a bump to `Cargo.toml` and `Cargo.lock` with `[skip ci]`, builds statically linked `rw-linux-x86_64` and `rw-linux-aarch64` binaries with musl, and publishes them in a GitHub Release with that tag. Do not create release tags by hand. The workflow needs `contents: write` and must be able to push the bump commit to `main`; allow the Actions bot if branch protection is enabled.
