@@ -68,17 +68,14 @@ jobs:
           git add Cargo.toml Cargo.lock
           git commit -m "chore(release): v${{ steps.version.outputs.version }} [skip ci]"
 
-      - name: Build Linux binaries
+      - name: Build Linux binary
         run: |
-          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            cross build --release --locked --target "$target"
-          done
+          cross build --release --locked --target x86_64-unknown-linux-musl
 
-      - name: Package binaries
+      - name: Package binary
         run: |
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/rw dist/rw-linux-x86_64
-          cp target/aarch64-unknown-linux-musl/release/rw dist/rw-linux-aarch64
           chmod +x dist/*
           file dist/*
 

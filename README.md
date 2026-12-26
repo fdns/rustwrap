@@ -42,7 +42,7 @@ No Docker daemon is needed.
 
 ## Releases
 
-GitHub Releases provide statically linked Linux binaries for x86_64 and aarch64 (`rw-linux-x86_64` and `rw-linux-aarch64`). On each push to `main`, CI runs the tests and publishes a release for the Cargo package version. If that version is already tagged, CI bumps the patch version in `Cargo.toml` and `Cargo.lock` and commits the bump to `main` with `[skip ci]` before building and tagging. The binaries are built with musl and need no Rust toolchain or system libraries at runtime.
+GitHub Releases provide a statically linked Linux binary for x86_64 (`rw-linux-x86_64`). On each push to `main`, CI runs the tests and publishes a release for the Cargo package version. If that version is already tagged, CI bumps the patch version in `Cargo.toml` and `Cargo.lock` and commits the bump to `main` with `[skip ci]` before building and tagging. The binary is built with musl and needs no Rust toolchain or system libraries at runtime.
 
 ## Quick start
 
