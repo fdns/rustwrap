@@ -260,6 +260,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+The integration tests are one target compiled from `tests/e2e/main.rs`, split into `core`, `dsh`, `graphics`, and `rust` modules; shared fixture helpers live in `tests/utils/` and are not a separate target. Run only that target with `cargo test --test e2e`, or filter a module with, for example, `cargo test --test e2e dsh::`.
+
 Several test suites self-skip unless their host prerequisites are available. Use `cargo test -- --nocapture` when you need to see which suites were skipped. The tests start real DSH Web and exercise private DSH state, but they do not call model providers or use real host DSH credentials. Graphics tests use fixture sockets; real GPU and X11 MIT-SHM behavior must be validated from an ordinary host shell.
 
 The development shell may itself be inside Bubblewrap, with host `/dev` and `/tmp` masked and the real host home read-only. Use temporary HOME, state, workspace, socket, Cargo, and fixture directories. Do not modify real host Cargo, Rustup, Git, DSH, or display state from tests. If the host Cargo home is read-only, point `CARGO_HOME` at a writable temporary cache to fetch/build dependencies rather than changing the host cache.

@@ -1,16 +1,12 @@
+use crate::utils::{TestRoot, host_executable, require_bwrap, rustwrap_command, skip, write_file};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+use std::process::{Command, Output};
 
 struct TestEnv {
-    root: PathBuf,
+    root: TestRoot,
     home: PathBuf,
     workspace: PathBuf,
     cargo_home: PathBuf,
@@ -30,32 +26,24 @@ impl TestEnv {
 
     fn new_with_fixture_rustup(label: &str) -> Option<Self> {
         let host_path = env::var_os("PATH")?;
-        let cargo = find_host_executable("cargo", &host_path)?;
-        find_host_executable("rustc", &host_path)?;
-        let rustup = find_host_executable("rustup", &host_path)?;
+        let cargo = host_executable("cargo")?;
+        host_executable("rustc")?;
+        let rustup = host_executable("rustup")?;
         if cargo.parent() != rustup.parent() {
             return None;
         }
 
         let mut environment = Self::create(label, PathBuf::new(), host_path);
-        environment.rustup_home = install_rustup_fixture(&environment.root.join("fixture-rustup"));
+        environment.rustup_home =
+            install_rustup_fixture(&environment.root.path().join("fixture-rustup"));
         Some(environment)
     }
 
     fn create(label: &str, rustup_home: PathBuf, host_path: OsString) -> Self {
-        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-        let raw_root = env::temp_dir().join(format!(
-            "rustwrap-rust-e2e-{label}-{}-{sequence}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&raw_root).expect("create test root");
-        let root = fs::canonicalize(&raw_root).expect("canonicalize test root");
-        let home = root.join("home");
-        let workspace = root.join("workspace");
-        let cargo_home = root.join("cargo-home");
-        for directory in [&home, &workspace, &cargo_home] {
-            fs::create_dir_all(directory).expect("create test directory");
-        }
+        let root = TestRoot::new(label);
+        let home = root.dir("home");
+        let workspace = root.dir("workspace");
+        let cargo_home = root.dir("cargo-home");
         Self {
             root,
             home,
@@ -67,18 +55,14 @@ impl TestEnv {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rustwrap"));
-        command.current_dir(&self.workspace).env_clear();
-        command.env("HOME", &self.home);
-        command.env("PATH", &self.host_path);
+        let mut command = rustwrap_command(
+            &self.home,
+            &self.workspace,
+            self.host_path.as_os_str(),
+            args,
+        );
         command.env("CARGO_HOME", &self.cargo_home);
         command.env("RUSTUP_HOME", &self.rustup_home);
-        command.env("USER", "rustwrap-test");
-        command.env("LOGNAME", "rustwrap-test");
-        command.env("SHELL", "/bin/sh");
-        command.env("TERM", "xterm");
-        command.env("LANG", "C.UTF-8");
-        command.args(args);
         command
     }
 
@@ -97,24 +81,19 @@ impl TestEnv {
     }
 }
 
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
 fn install_rustup_fixture(rustup_home: &Path) -> PathBuf {
-    let toolchain = rustup_home.join("toolchains/stable-placeholder/bin");
-    fs::create_dir_all(&toolchain).expect("create fixture toolchain");
-    let cargo = toolchain.join("cargo");
-    fs::write(&cargo, "#!/bin/sh\nexit 0\n").expect("write fixture cargo");
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
-        .expect("make fixture cargo executable");
-    fs::write(
-        rustup_home.join("settings.toml"),
+    write_file(
+        rustup_home,
+        "toolchains/stable-placeholder/bin/cargo",
+        "#!/bin/sh\nexit 0\n",
+        0o755,
+    );
+    write_file(
+        rustup_home,
+        "settings.toml",
         "version = \"12\"\ndefault_toolchain = \"stable-placeholder\"\nprofile = \"default\"\n",
-    )
-    .expect("write fixture settings");
+        0o644,
+    );
     rustup_home.to_path_buf()
 }
 
@@ -127,7 +106,7 @@ impl HostRust {
     fn discover() -> Option<Self> {
         let host_path = env::var_os("PATH")?;
         for tool in ["cargo", "rustc", "cargo-fmt", "cargo-clippy"] {
-            find_host_executable(tool, &host_path)?;
+            host_executable(tool)?;
         }
         let rustup_home = rustup_home_from_process()?;
         Some(Self {
@@ -135,18 +114,6 @@ impl HostRust {
             host_path,
         })
     }
-}
-
-fn find_host_executable(name: &str, path: &OsString) -> Option<PathBuf> {
-    env::split_paths(path)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(name))
-        .find(|candidate| {
-            fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
-        .and_then(|candidate| fs::canonicalize(candidate).ok())
 }
 
 fn rustup_home_from_process() -> Option<PathBuf> {
@@ -169,27 +136,6 @@ fn rustup_home_from_process() -> Option<PathBuf> {
     }
 }
 
-fn bwrap_usable() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("bwrap")
-            .args([
-                "--unshare-user",
-                "--unshare-pid",
-                "--ro-bind",
-                "/",
-                "/",
-                "--",
-                "/bin/true",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
-
 fn output_details(output: &Output) -> String {
     format!(
         "status: {}\nstdout:\n{}\nstderr:\n{}",
@@ -201,12 +147,14 @@ fn output_details(output: &Output) -> String {
 
 #[test]
 fn rust_tools_build_and_test_with_a_temporary_cargo_home() {
-    if !bwrap_usable() {
-        eprintln!("skipping rust E2E: nested Bubblewrap is unavailable");
+    if !require_bwrap("rust_tools_build_and_test_with_a_temporary_cargo_home") {
         return;
     }
     let Some(environment) = TestEnv::new("rust-tools") else {
-        eprintln!("skipping rust E2E: no usable Rustup/Cargo toolchain was found on the host");
+        skip(
+            "rust_tools_build_and_test_with_a_temporary_cargo_home",
+            "no usable Rustup/Cargo toolchain was found on the host",
+        );
         return;
     };
     environment.write_project();
@@ -271,12 +219,14 @@ fn rust_tools_build_and_test_with_a_temporary_cargo_home() {
 
 #[test]
 fn rustup_mutations_fail_cleanly_when_rustup_home_is_read_only() {
-    if !bwrap_usable() {
-        eprintln!("skipping rustup read-only E2E: nested Bubblewrap is unavailable");
+    if !require_bwrap("rustup_mutations_fail_cleanly_when_rustup_home_is_read_only") {
         return;
     }
     let Some(environment) = TestEnv::new_with_fixture_rustup("rustup-readonly") else {
-        eprintln!("skipping rustup read-only E2E: no host Cargo/Rustup shims were found");
+        skip(
+            "rustup_mutations_fail_cleanly_when_rustup_home_is_read_only",
+            "no host Cargo/Rustup shims were found",
+        );
         return;
     };
     let settings_path = environment.rustup_home.join("settings.toml");

@@ -1,3 +1,6 @@
+use crate::utils::{
+    TestRoot, host_executable, require_bwrap, rustwrap_command, skip, write_executable, write_file,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -5,19 +8,16 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
-
 struct TestEnv {
-    root: PathBuf,
+    root: TestRoot,
     home: PathBuf,
     workspace: PathBuf,
     host_dsh: PathBuf,
@@ -27,20 +27,11 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(label: &str) -> Self {
-        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-        let raw_root = env::temp_dir().join(format!(
-            "rustwrap-dsh-e2e-{label}-{}-{sequence}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&raw_root).expect("create test root");
-        let root = fs::canonicalize(&raw_root).expect("canonicalize test root");
-        let home = root.join("home");
-        let workspace = root.join("workspace");
-        let host_dsh = root.join("host-dsh");
-        let state = root.join("state");
-        for directory in [&home, &workspace, &host_dsh, &state] {
-            fs::create_dir_all(directory).expect("create test directory");
-        }
+        let root = TestRoot::new(label);
+        let home = root.dir("home");
+        let workspace = root.dir("workspace");
+        let host_dsh = root.dir("host-dsh");
+        let state = root.dir("state");
         Self {
             root,
             home,
@@ -52,20 +43,18 @@ impl TestEnv {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rustwrap"));
-        command.current_dir(&self.workspace).env_clear();
-        command.env("HOME", &self.home);
+        let mut command = rustwrap_command(
+            &self.home,
+            &self.workspace,
+            self.host_path.as_os_str(),
+            args,
+        );
         command
-            .env("USER", "rustwrap-test")
-            .env("LOGNAME", "rustwrap-test");
-        command.env("SHELL", "/bin/bash");
-        command.env("TERM", "xterm-256color");
-        command.env("LANG", "C.UTF-8");
+            .env("SHELL", "/bin/bash")
+            .env("TERM", "xterm-256color");
         command.env("TZ", "UTC");
         command.env("XDG_STATE_HOME", &self.state);
         command.env("DSH_HOME", &self.host_dsh);
-        command.env("PATH", &self.host_path);
-        command.args(args);
         command
     }
 
@@ -113,68 +102,16 @@ impl TestEnv {
     }
 }
 
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn write_file(root: &Path, relative: &str, contents: &str, mode: u32) {
-    let path = root.join(relative);
-    fs::create_dir_all(path.parent().expect("file has parent")).expect("create parent");
-    fs::write(&path, contents).expect("write fixture file");
-    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("set fixture mode");
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("set executable mode");
-}
-
-fn on_path(name: &str) -> bool {
-    let Some(path) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path).any(|directory| {
-        directory.is_absolute()
-            && fs::metadata(directory.join(name)).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-    })
-}
-
-fn bwrap_usable() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("bwrap")
-            .args([
-                "--unshare-user",
-                "--unshare-pid",
-                "--ro-bind",
-                "/",
-                "/",
-                "--",
-                "/bin/true",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
-
 fn skip_if_unavailable(test_name: &str, require_real_dsh: bool) -> bool {
-    if !bwrap_usable() {
-        eprintln!("skipping {test_name}: nested Bubblewrap is unavailable");
+    if !require_bwrap(test_name) {
         return true;
     }
-    if !on_path("node") {
-        eprintln!("skipping {test_name}: Node is not on the host PATH");
+    if host_executable("node").is_none() {
+        skip(test_name, "Node is not on the host PATH");
         return true;
     }
-    if require_real_dsh && !on_path("dsh") {
-        eprintln!("skipping {test_name}: DSH is not on the host PATH");
+    if require_real_dsh && host_executable("dsh").is_none() {
+        skip(test_name, "DSH is not on the host PATH");
         return true;
     }
     false
@@ -199,22 +136,9 @@ struct HostRust {
     rustup_home: PathBuf,
 }
 
-fn find_host_tool(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(name))
-        .find(|candidate| {
-            fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
-        .and_then(|candidate| fs::canonicalize(candidate).ok())
-}
-
 fn host_rust() -> Option<HostRust> {
-    find_host_tool("cargo")?;
-    find_host_tool("rustc")?;
+    host_executable("cargo")?;
+    host_executable("rustc")?;
     let raw = match env::var_os("RUSTUP_HOME") {
         Some(value) if !value.is_empty() => {
             let path = PathBuf::from(value);
@@ -235,7 +159,7 @@ fn host_rust() -> Option<HostRust> {
 }
 
 fn install_fixture_dsh(environment: &TestEnv, api_canary: &str, probe_rust: bool) -> PathBuf {
-    let install = environment.root.join("fixture-dsh");
+    let install = environment.root.path().join("fixture-dsh");
     let node_modules = install.join("node_modules");
     let package = node_modules.join("@deepseek-ai/dsh");
     fs::create_dir_all(package.join("lib")).expect("create fixture package");
@@ -591,7 +515,10 @@ fn fixture_dsh_gets_node_dsh_and_rust_on_path() {
         return;
     }
     let Some(host_rust) = host_rust() else {
-        eprintln!("skipping fixture_dsh_gets_node_dsh_and_rust_on_path: no Rustup toolchain");
+        skip(
+            "fixture_dsh_gets_node_dsh_and_rust_on_path",
+            "no Rustup toolchain",
+        );
         return;
     };
     let environment = TestEnv::new("fixture-dsh-rust");
@@ -599,7 +526,7 @@ fn fixture_dsh_gets_node_dsh_and_rust_on_path() {
     let api_canary = "not-a-real-dsh-key";
     let fake_bin = install_fixture_dsh(&environment, api_canary, true);
     let path = fake_path(&fake_bin, &environment.host_path);
-    let cargo_home = environment.root.join("cargo-home");
+    let cargo_home = environment.root.path().join("cargo-home");
     fs::create_dir_all(&cargo_home).expect("create temporary Cargo home");
 
     let output = environment
@@ -640,10 +567,10 @@ fn fixture_dsh_gets_node_dsh_and_rust_on_path() {
 
     let sandbox_path = fields.get("path").expect("fixture DSH should report PATH");
     let entries: Vec<PathBuf> = env::split_paths(OsStr::new(sandbox_path)).collect();
-    let node_bin = find_host_tool("node")
+    let node_bin = host_executable("node")
         .and_then(|node| node.parent().map(Path::to_path_buf))
         .expect("Node binary directory");
-    let cargo_bin = find_host_tool("cargo")
+    let cargo_bin = host_executable("cargo")
         .and_then(|cargo| cargo.parent().map(Path::to_path_buf))
         .expect("Cargo binary directory");
     assert!(
@@ -678,7 +605,7 @@ fn dsh_receives_graphics_display_environment_and_socket() {
     let fake_bin = install_fixture_dsh(&environment, api_canary, false);
     let path = fake_path(&fake_bin, &environment.host_path);
 
-    let runtime = environment.root.join("runtime");
+    let runtime = environment.root.path().join("runtime");
     fs::create_dir_all(&runtime).expect("create fixture runtime dir");
     let socket = runtime.join("wayland-test");
     let _listener = UnixListener::bind(&socket).expect("bind fixture Wayland socket");
@@ -722,16 +649,16 @@ fn missing_rust_warns_but_still_runs_dsh() {
     let api_canary = "not-a-real-dsh-key";
     let fake_bin = install_fixture_dsh(&environment, api_canary, false);
 
-    let runtime_bin = environment.root.join("runtime-only-bin");
+    let runtime_bin = environment.root.path().join("runtime-only-bin");
     fs::create_dir_all(&runtime_bin).expect("create restricted runtime bin");
     for (name, source) in [
         (
             "bwrap",
-            find_host_tool("bwrap").expect("host bwrap for the test runtime"),
+            host_executable("bwrap").expect("host bwrap for the test runtime"),
         ),
         (
             "node",
-            find_host_tool("node").expect("host Node for the test runtime"),
+            host_executable("node").expect("host Node for the test runtime"),
         ),
         ("dsh", fake_bin.join("dsh")),
     ] {

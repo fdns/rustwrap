@@ -29,12 +29,16 @@ The project uses Rust 2024 edition. `Cargo.lock` is tracked. Keep changes synchr
 
 A green `cargo test` can still contain skipped coverage: several suites self-skip when Bubblewrap, user namespaces, Node, DSH, Rust, or a toolchain component is missing. Run with `--nocapture` when skip behavior matters. A skipped test is not verification. Report skipped suites explicitly.
 
-New behavior needs focused unit tests. Integration coverage belongs in the matching file under `tests/`:
+The integration tests form one target, `e2e`, compiled from `tests/e2e/main.rs`. Run it with `cargo test --test e2e`; filter a suite module with, for example, `cargo test --test e2e dsh::`.
 
-- `e2e.rs`: core isolation, mounts, environment, signals.
-- `dsh_e2e.rs`: DSH runtime, state, Web startup, and fixture DSH behavior.
-- `rust_e2e.rs`: Cargo/Rustup access and read-only Rustup behavior.
-- `graphics_e2e.rs`: Wayland fixture exposure and no-flag behavior.
+New behavior needs focused unit tests. Integration coverage belongs in the matching suite module under `tests/e2e/`:
+
+- `tests/e2e/core.rs`: core isolation, mounts, environment, signals.
+- `tests/e2e/dsh.rs`: DSH runtime, state, Web startup, and fixture DSH behavior.
+- `tests/e2e/rust.rs`: Cargo/Rustup access and read-only Rustup behavior.
+- `tests/e2e/graphics.rs`: Wayland fixture exposure and no-flag behavior.
+
+Shared integration-test plumbing, including temporary roots, the common command environment, Bubblewrap probing, host tool lookup, fixture writers, and skip reporting, lives in `tests/utils/mod.rs`; it is not a test target. Library unit-test helpers remain in `src/test_support.rs` and cannot be imported by integration test crates.
 
 Tests must be self-contained. Use temporary HOME, state, workspace, socket, and Cargo directories. Never use the real host DSH home or credentials in a test. Never modify real host Cargo, Rustup, Git, display, or DSH state. Do not require a GPU or a live display; mock/inventory tests cover hardware combinations.
 

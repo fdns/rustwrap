@@ -1,19 +1,17 @@
+use crate::utils::{MINIMAL_HOST_PATH, TestRoot, host_executable, require_bwrap, rustwrap_command};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-
-static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 const FIXED_SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 struct TestEnv {
-    root: PathBuf,
+    root: TestRoot,
     home: PathBuf,
     workspace: PathBuf,
 }
@@ -28,21 +26,13 @@ impl TestEnv {
     }
 
     fn create(label: &str, workspace_inside_home: bool) -> Self {
-        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-        let raw_root = std::env::temp_dir().join(format!(
-            "rustwrap-e2e-{label}-{}-{sequence}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&raw_root).expect("create test root");
-        let root = fs::canonicalize(&raw_root).expect("canonicalize test root");
-        let home = root.join("home");
-        fs::create_dir_all(&home).expect("create test home");
+        let root = TestRoot::new(label);
+        let home = root.dir("home");
         let workspace = if workspace_inside_home {
-            home.join("project")
+            root.dir("home/project")
         } else {
-            root.join("project")
+            root.dir("project")
         };
-        fs::create_dir_all(&workspace).expect("create test workspace");
         Self {
             root,
             home,
@@ -51,18 +41,12 @@ impl TestEnv {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rustwrap"));
-        command.current_dir(&self.workspace);
-        command.env_clear();
-        command.env("HOME", &self.home);
-        command.env("PATH", "/usr/local/bin:/usr/bin:/bin");
-        command.env("USER", "rustwrap-test");
-        command.env("LOGNAME", "rustwrap-test");
-        command.env("SHELL", "/bin/sh");
-        command.env("TERM", "xterm");
-        command.env("LANG", "C.UTF-8");
-        command.args(args);
-        command
+        rustwrap_command(
+            &self.home,
+            &self.workspace,
+            OsStr::new(MINIMAL_HOST_PATH),
+            args,
+        )
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -86,63 +70,8 @@ impl TestEnv {
     }
 }
 
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn bwrap_usable() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("bwrap")
-            .args([
-                "--unshare-user",
-                "--unshare-pid",
-                "--unshare-uts",
-                "--unshare-cgroup-try",
-                "--unshare-ipc",
-                "--die-with-parent",
-                "--ro-bind",
-                "/",
-                "/",
-                "--",
-                "/bin/true",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
-
-fn require_bwrap(test_name: &str) -> bool {
-    if bwrap_usable() {
-        true
-    } else {
-        eprintln!(
-            "skipping {test_name}: Bubblewrap user/PID namespaces are not available on this host"
-        );
-        false
-    }
-}
-
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-fn host_executable(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(name))
-        .find(|candidate| {
-            fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
-        .and_then(|candidate| fs::canonicalize(candidate).ok())
 }
 
 fn wait_for_file(child: &mut Child, path: &Path) {
@@ -228,7 +157,7 @@ fn host_home_siblings_and_sensitive_paths_are_hidden() {
     let home_canary = environment.home.join(".ssh/id_test");
     fs::create_dir_all(home_canary.parent().unwrap()).unwrap();
     fs::write(&home_canary, "host home canary").unwrap();
-    let sibling = environment.root.join("sibling.txt");
+    let sibling = environment.root.path().join("sibling.txt");
     fs::write(&sibling, "outside the workspace").unwrap();
     let host_pid = std::process::id().to_string();
 
@@ -267,12 +196,13 @@ fn tmp_is_private_and_host_tmp_is_not_exposed() {
         return;
     }
     let environment = TestEnv::new("tmp");
-    let host_tmp_canary = environment.root.join("host-tmp-canary");
+    let host_tmp_canary = environment.root.path().join("host-tmp-canary");
     fs::write(&host_tmp_canary, "host /tmp content").unwrap();
     let private_name = format!(
         "{}-sandbox-private",
         environment
             .root
+            .path()
             .file_name()
             .expect("test root has a name")
             .to_string_lossy()
@@ -358,7 +288,7 @@ fn missing_rust_warns_without_failing_the_command() {
         return;
     }
     let environment = TestEnv::new("missing-rust-warning");
-    let only_bwrap = environment.root.join("only-bwrap");
+    let only_bwrap = environment.root.path().join("only-bwrap");
     fs::create_dir_all(&only_bwrap).unwrap();
     symlink(
         host_executable("bwrap").expect("the host test already requires bwrap"),
@@ -587,7 +517,7 @@ fn unsafe_workspaces_are_refused_before_launch() {
 fn missing_bubblewrap_fails_closed_without_running_the_command() {
     let environment = TestEnv::new("missing-bwrap");
     let marker = environment.workspace.join("marker");
-    let empty_path = environment.root.join("empty-path");
+    let empty_path = environment.root.path().join("empty-path");
     fs::create_dir_all(&empty_path).unwrap();
 
     let output = environment
