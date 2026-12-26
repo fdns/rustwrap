@@ -9,9 +9,9 @@ Instructions for AI coding agents working in this repository. Read this before c
 Current public commands are in `src/cli.rs`. Wrapper flags must precede the subcommand:
 
 ```text
-rustwrap [--sandbox bwrap] doctor
-rustwrap [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
-rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
+rw [--sandbox bwrap] doctor
+rw [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
+rw [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
 ```
 
 Bubblewrap is the only implemented backend. Keep the backend boundary ready for Docker and macOS Seatbelt, but do not implement those backends as part of unrelated work.
@@ -117,7 +117,7 @@ Treat these as the project's security contract:
 - Display/GPU environment must not leak into default sessions. `--graphics` is a wrapper flag before the subcommand; a trailing `dsh --graphics` belongs to DSH.
 - Do not parse or auto-open DSH's launch URL. The host browser opens the printed URL.
 - Expose Rust by default when the host has it. Missing/incomplete Rust is a warning, not a launch blocker for DSH. The shared Cargo home is intentional; Rustup stays read-only.
-- `rustwrap doctor` is read-only: it probes the selected backend, workspace, DSH/Node compatibility, optional Rust and graphics, and DSH private state without launching DSH, opening a browser, seeding or locking state, or writing rustwrap files; it does not build or fetch. Required checks determine exit 0/1; optional gaps and uninitialized state do not fail; usage errors remain 2. `--graphics` is invalid with doctor, and there is no JSON mode.
+- `rw doctor` is read-only: it probes the selected backend, workspace, DSH/Node compatibility, optional Rust and graphics, and DSH private state without launching DSH, opening a browser, seeding or locking state, or writing rustwrap files; it does not build or fetch. Required checks determine exit 0/1; optional gaps and uninitialized state do not fail; usage errors remain 2. `--graphics` is invalid with doctor, and there is no JSON mode.
 - Environment values for the sandbox come from typed session provisioning. Do not pass arbitrary host variables through, and do not add generic passthrough flags without a security review.
 
 ## Dependencies and style

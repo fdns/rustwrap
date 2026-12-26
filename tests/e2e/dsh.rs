@@ -451,7 +451,7 @@ fn fixture_dsh_sees_private_state_and_only_forwarded_environment() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("rustwrap: warning:"),
+        String::from_utf8_lossy(&output.stderr).contains("rw: warning:"),
         "the test environment has no shared Rust toolchain, so a warning was expected"
     );
 
@@ -543,7 +543,7 @@ fn fixture_dsh_gets_node_dsh_and_rust_on_path() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        !String::from_utf8_lossy(&output.stderr).contains("rustwrap: warning:"),
+        !String::from_utf8_lossy(&output.stderr).contains("rw: warning:"),
         "unexpected warning for a complete DSH+Rust environment: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -677,7 +677,7 @@ fn missing_rust_warns_but_still_runs_dsh() {
     );
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(
-        diagnostic.contains("rustwrap: warning:") && diagnostic.contains("Rust is unavailable"),
+        diagnostic.contains("rw: warning:") && diagnostic.contains("Rust is unavailable"),
         "missing Rust did not produce the expected warning: {diagnostic}"
     );
     assert!(

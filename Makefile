@@ -1,6 +1,6 @@
 # Convenience targets for building and installing rustwrap.
-# The installed command is named `rw` by default; set BIN=rustwrap to keep
-# the original name.
+# The binary target and installed command are named `rw` by default; set BIN
+# to install it under another name.
 
 CARGO ?= cargo
 TARGET_DIR ?= target
@@ -14,7 +14,7 @@ build:
 	$(CARGO) build --release --locked --target-dir "$(TARGET_DIR)"
 
 install: build
-	install -Dm755 "$(TARGET_DIR)/release/rustwrap" "$(DESTDIR)$(BINDIR)/$(BIN)"
+	install -Dm755 "$(TARGET_DIR)/release/rw" "$(DESTDIR)$(BINDIR)/$(BIN)"
 
 uninstall:
 	rm -f -- "$(DESTDIR)$(BINDIR)/$(BIN)"

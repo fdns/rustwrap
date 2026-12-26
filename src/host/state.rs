@@ -50,7 +50,7 @@ pub fn prepare_dsh_state(
         context.workspace(),
         &guarded_host_home,
         "the host DSH home",
-        "rustwrap never mounts the host DSH home; use a project directory outside it.",
+        "rw never mounts the host DSH home; use a project directory outside it.",
     )?;
     guard_overlap(
         context.workspace(),
@@ -153,7 +153,7 @@ pub fn inspect_dsh_state(
         context.workspace(),
         &guarded_host_home,
         "the host DSH home",
-        "rustwrap never mounts the host DSH home; use a project directory outside it.",
+        "rw never mounts the host DSH home; use a project directory outside it.",
     )?;
     guard_overlap(
         context.workspace(),

@@ -26,7 +26,7 @@ where
             Ok(0)
         }
         Parsed::Version => {
-            println!("rustwrap {}", env!("CARGO_PKG_VERSION"));
+            println!("rw {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         Parsed::Doctor(doctor_command) => {
@@ -51,7 +51,7 @@ where
             let prepared =
                 prepare_run_with_warnings(&run, &host, &cwd, session::current_euid(), &registry)?;
             for warning in &prepared.warnings {
-                eprintln!("rustwrap: warning: {warning}");
+                eprintln!("rw: warning: {warning}");
             }
             launch::exec(prepared.launch)?;
             Ok(0)

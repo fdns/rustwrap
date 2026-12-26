@@ -112,7 +112,7 @@ impl SandboxBackend for BubblewrapBackend {
         })?;
         if output.status.success() {
             return Ok(BackendProbe::ready(format!(
-                "Bubblewrap at '{}' can create the namespaces used by rustwrap",
+                "Bubblewrap at '{}' can create the namespaces used by rw",
                 program.display()
             )));
         }
@@ -315,12 +315,12 @@ fn require_directory(path: &Path) -> Result<(), Error> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(Error::backend(format!(
-            "required host path '{}' is not a directory; rustwrap cannot construct its sandbox \
+            "required host path '{}' is not a directory; rw cannot construct its sandbox \
              root",
             path.display()
         ))),
         Err(error) => Err(Error::backend(format!(
-            "required host directory '{}' is missing or unreadable ({error}); rustwrap cannot \
+            "required host directory '{}' is missing or unreadable ({error}); rw cannot \
              construct its sandbox root",
             path.display()
         ))),
@@ -374,14 +374,14 @@ fn etc_mount_entries(host_root: &Path) -> Result<Vec<PathBuf>, Error> {
             Ok(metadata) if metadata.is_file() => entries.push(path),
             Ok(_) => {
                 return Err(Error::backend(format!(
-                    "required host path '{}' is not a regular file; rustwrap cannot construct its \
+                    "required host path '{}' is not a regular file; rw cannot construct its \
                      sandbox root",
                     path.display()
                 )));
             }
             Err(error) => {
                 return Err(Error::backend(format!(
-                    "required host file '{}' is missing or unreadable ({error}); rustwrap cannot \
+                    "required host file '{}' is missing or unreadable ({error}); rw cannot \
                      construct its sandbox root",
                     path.display()
                 )));
@@ -406,7 +406,7 @@ fn etc_mount_entries(host_root: &Path) -> Result<Vec<PathBuf>, Error> {
 fn resolve_bwrap(path: Option<&OsStr>, workspace: &Path) -> Result<PathBuf, Error> {
     let path = path.ok_or_else(|| {
         Error::backend(format!(
-            "cannot find '{BWRAP}': PATH is not set; install bubblewrap and rerun rustwrap"
+            "cannot find '{BWRAP}': PATH is not set; install bubblewrap and rerun rw"
         ))
     })?;
 
@@ -441,7 +441,7 @@ fn resolve_bwrap(path: Option<&OsStr>, workspace: &Path) -> Result<PathBuf, Erro
     } else {
         Err(Error::backend(format!(
             "bubblewrap executable '{BWRAP}' was not found on PATH; install bubblewrap and rerun \
-             rustwrap"
+             rw"
         )))
     }
 }
@@ -1002,7 +1002,7 @@ mod tests {
             .probe(&workspace)
             .expect("the probe script should report success");
 
-        assert!(probe.summary().contains("namespaces used by rustwrap"));
+        assert!(probe.summary().contains("namespaces used by rw"));
         let captured = fs::read_to_string(&capture).expect("probe arguments should be captured");
         let args: Vec<String> = captured.lines().map(str::to_owned).collect();
         for flag in [

@@ -183,7 +183,7 @@ fn rust_tools_build_and_test_with_a_temporary_cargo_home() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stderr.contains("rustwrap: warning:"),
+        !stderr.contains("rw: warning:"),
         "unexpected rustwrap warning for a complete Rust setup:\n{stderr}"
     );
     assert!(

@@ -4,12 +4,12 @@ use std::ffi::OsString;
 pub const DEFAULT_SANDBOX: &str = "bwrap";
 
 pub const HELP: &str = "\
-rustwrap - run an AI agent or command in a sandbox
+rw - run an AI agent or command in a sandbox
 
 USAGE:
-    rustwrap [--sandbox bwrap] doctor
-    rustwrap [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
-    rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
+    rw [--sandbox bwrap] doctor
+    rw [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
+    rw [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
 
 OPTIONS:
     --sandbox <NAME>   Sandbox backend to use (default: bwrap)
@@ -243,7 +243,7 @@ mod tests {
                 "doctor arguments should be rejected: {args:?}"
             );
         }
-        assert!(HELP.contains("rustwrap [--sandbox bwrap] doctor"));
+        assert!(HELP.contains("rw [--sandbox bwrap] doctor"));
         assert!(HELP.contains("Exits 0 when required checks pass"));
     }
 

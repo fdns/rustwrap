@@ -61,7 +61,7 @@ struct DiagnosticSection {
     lines: Vec<DiagnosticLine>,
 }
 
-/// A read-only readiness report produced by `rustwrap doctor`.
+/// A read-only readiness report produced by `rw doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DoctorReport {
     sections: Vec<DiagnosticSection>,
@@ -92,7 +92,7 @@ impl DoctorReport {
 
     pub fn render(&self) -> String {
         let mut output = String::new();
-        output.push_str("rustwrap doctor\n\n");
+        output.push_str("rw doctor\n\n");
         output.push_str(
             "Read-only inspection: no DSH session is started, no browser is opened, and no \
              rustwrap or DSH state is written.\n",

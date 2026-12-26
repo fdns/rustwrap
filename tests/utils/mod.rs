@@ -56,7 +56,7 @@ pub(crate) fn rustwrap_command(
     path: &OsStr,
     args: &[&str],
 ) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rustwrap"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rw"));
     command.current_dir(workspace);
     command.env_clear();
     command.env("HOME", home);

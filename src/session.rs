@@ -428,7 +428,7 @@ impl Session {
 pub fn ensure_not_root(euid: u32) -> Result<(), Error> {
     if euid == 0 {
         Err(Error::refused(
-            "refusing to run as root (effective UID 0); run rustwrap as an unprivileged user",
+            "refusing to run as root (effective UID 0); run rw as an unprivileged user",
         ))
     } else {
         Ok(())

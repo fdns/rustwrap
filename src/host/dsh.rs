@@ -83,7 +83,7 @@ pub fn resolve_runtime(
     let path = host.path.as_deref().ok_or_else(|| {
         Error::backend(
             "cannot find Node and DSH because PATH is not set in the host environment; run \
-             rustwrap from a shell with PATH set",
+             rw from a shell with PATH set",
         )
     })?;
 
@@ -159,7 +159,7 @@ fn validate_node_compatibility(node: &Path, dsh: &Path) -> Result<(), Error> {
     if !output.status.success() {
         return Err(Error::backend(format!(
             "Node '{} --version' failed with {}; fix the Node installation before running \
-             rustwrap dsh",
+             rw dsh",
             node.display(),
             output.status
         )));
@@ -376,7 +376,7 @@ fn find_host_executable(name: &str, path: &OsStr, workspace: &Path) -> Result<Pa
         ))),
         ExecutableLookup::Missing => Err(Error::backend(format!(
             "cannot find '{name}' on PATH; install it and make it available before running \
-             rustwrap dsh"
+             rw dsh"
         ))),
     }
 }

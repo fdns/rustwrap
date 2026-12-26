@@ -534,7 +534,7 @@ fn missing_bubblewrap_fails_closed_without_running_the_command() {
         "unexpected missing-bwrap diagnostic: {diagnostic:?}"
     );
     assert!(
-        diagnostic.contains("rustwrap doctor"),
+        diagnostic.contains("rw doctor"),
         "missing-bwrap diagnostic should point at the read-only doctor: {diagnostic:?}"
     );
     assert!(
@@ -581,7 +581,7 @@ fn help_and_version_do_not_launch_a_sandbox() {
 
     let version = environment.run(&["--version"]);
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).starts_with("rustwrap "));
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("rw "));
 }
 
 #[test]
