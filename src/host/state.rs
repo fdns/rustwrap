@@ -46,11 +46,17 @@ pub fn prepare_dsh_state(
 ) -> Result<DshState, Error> {
     let host_dsh_home = dsh::effective_host_dsh_home(host, context)?;
     let guarded_host_home = canonicalize_or_lexical(&host_dsh_home);
-    guard_overlap(context.workspace(), &guarded_host_home, "the host DSH home")?;
+    guard_overlap(
+        context.workspace(),
+        &guarded_host_home,
+        "the host DSH home",
+        "rustwrap never mounts the host DSH home; use a project directory outside it.",
+    )?;
     guard_overlap(
         context.workspace(),
         sandbox_dsh_home,
         "the sandbox DSH home",
+        "use a project directory that does not overlap the sandbox's private DSH home.",
     )?;
 
     let workspace_state = prepare_workspace_state(host, context)?;
@@ -92,6 +98,113 @@ pub fn prepare_dsh_state(
     })
 }
 
+/// Read-only view of the host-backed DSH state for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshStateInspection {
+    location: PathBuf,
+    initialized: bool,
+    private_dsh_home: PathBuf,
+    private_dsh_home_exists: bool,
+    seed_current: bool,
+    host_dsh_home: PathBuf,
+    host_dsh_home_exists: bool,
+}
+
+impl DshStateInspection {
+    pub fn location(&self) -> &Path {
+        &self.location
+    }
+
+    pub fn initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn private_dsh_home(&self) -> &Path {
+        &self.private_dsh_home
+    }
+
+    pub fn private_dsh_home_exists(&self) -> bool {
+        self.private_dsh_home_exists
+    }
+
+    pub fn seed_current(&self) -> bool {
+        self.seed_current
+    }
+
+    pub fn host_dsh_home(&self) -> &Path {
+        &self.host_dsh_home
+    }
+
+    pub fn host_dsh_home_exists(&self) -> bool {
+        self.host_dsh_home_exists
+    }
+}
+
+/// Locate existing per-workspace state and seed metadata without creating,
+/// seeding, or locking anything.
+pub fn inspect_dsh_state(
+    host: &HostEnvironment,
+    context: &SessionContext,
+    sandbox_dsh_home: &Path,
+) -> Result<DshStateInspection, Error> {
+    let host_dsh_home = dsh::effective_host_dsh_home(host, context)?;
+    let guarded_host_home = canonicalize_or_lexical(&host_dsh_home);
+    guard_overlap(
+        context.workspace(),
+        &guarded_host_home,
+        "the host DSH home",
+        "rustwrap never mounts the host DSH home; use a project directory outside it.",
+    )?;
+    guard_overlap(
+        context.workspace(),
+        sandbox_dsh_home,
+        "the sandbox DSH home",
+        "use a project directory that does not overlap the sandbox's private DSH home.",
+    )?;
+
+    let state_base = state_base(host, context);
+    let workspaces = state_base.join("rustwrap").join("workspaces");
+    let (location, initialized) = match locate_workspace_state(&workspaces, context.workspace())? {
+        WorkspaceStateLocation::Existing(path) => (path, true),
+        WorkspaceStateLocation::Planned(path) => (path, false),
+    };
+    let private_dsh_home = location.join(PRIVATE_DSH_HOME);
+    let private_dsh_home_exists = initialized
+        && fs::symlink_metadata(&private_dsh_home)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+    let seed_current = if initialized {
+        marker_is_current(&location.join(SEED_MARKER))?
+    } else {
+        false
+    };
+    let host_dsh_home_exists = match fs::metadata(&host_dsh_home) {
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => {
+            return Err(Error::refused(format!(
+                "host DSH home '{}' is not a directory",
+                host_dsh_home.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(Error::refused(format!(
+                "cannot inspect host DSH home '{}': {error}",
+                host_dsh_home.display()
+            )));
+        }
+    };
+
+    Ok(DshStateInspection {
+        location,
+        initialized,
+        private_dsh_home,
+        private_dsh_home_exists,
+        seed_current,
+        host_dsh_home,
+        host_dsh_home_exists,
+    })
+}
+
 fn canonicalize_or_lexical(path: &Path) -> PathBuf {
     if let Ok(path) = fs::canonicalize(path) {
         return path;
@@ -104,13 +217,19 @@ fn canonicalize_or_lexical(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn guard_overlap(workspace: &Path, protected: &Path, description: &str) -> Result<(), Error> {
+fn guard_overlap(
+    workspace: &Path,
+    protected: &Path,
+    description: &str,
+    guidance: &str,
+) -> Result<(), Error> {
     if workspace == protected
         || workspace.starts_with(protected)
         || protected.starts_with(workspace)
     {
         return Err(Error::refused(format!(
-            "refusing to use '{}' as the workspace because it overlaps {description} '{}'",
+            "refusing to use '{}' as the workspace because it overlaps {description} '{}'. \
+             {guidance}",
             workspace.display(),
             protected.display()
         )));
@@ -122,17 +241,7 @@ fn prepare_workspace_state(
     host: &HostEnvironment,
     context: &SessionContext,
 ) -> Result<PathBuf, Error> {
-    let base = match host.xdg_state_home.clone() {
-        Some(value) if !value.is_empty() => {
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                path
-            } else {
-                context.home().join(".local/state")
-            }
-        }
-        _ => context.home().join(".local/state"),
-    };
+    let base = state_base(host, context);
 
     fs::create_dir_all(&base).map_err(|error| {
         Error::refused(format!(
@@ -152,6 +261,80 @@ fn prepare_workspace_state(
     let workspaces = rustwrap_root.join("workspaces");
     make_private_dir(&workspaces)?;
     claim_workspace_state(&rustwrap_root, &workspaces, context.workspace())
+}
+
+fn state_base(host: &HostEnvironment, context: &SessionContext) -> PathBuf {
+    match host.xdg_state_home.clone() {
+        Some(value) if !value.is_empty() => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                context.home().join(".local/state")
+            }
+        }
+        _ => context.home().join(".local/state"),
+    }
+}
+
+enum WorkspaceStateLocation {
+    Existing(PathBuf),
+    Planned(PathBuf),
+}
+
+fn locate_workspace_state(
+    workspaces: &Path,
+    workspace: &Path,
+) -> Result<WorkspaceStateLocation, Error> {
+    let key = workspace_key(workspace);
+    match fs::symlink_metadata(workspaces) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(Error::refused(format!(
+                "rustwrap workspaces path '{}' exists but is not a real directory",
+                workspaces.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(WorkspaceStateLocation::Planned(workspaces.join(key)));
+        }
+        Err(error) => {
+            return Err(Error::refused(format!(
+                "cannot inspect rustwrap workspaces path '{}': {error}",
+                workspaces.display()
+            )));
+        }
+    }
+
+    for suffix in 0..=1000u32 {
+        let name = if suffix == 0 {
+            key.clone()
+        } else {
+            format!("{key}-{suffix}")
+        };
+        let candidate = workspaces.join(name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {
+                if workspace_record_matches(&candidate, workspace)? {
+                    return Ok(WorkspaceStateLocation::Existing(candidate));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(WorkspaceStateLocation::Planned(candidate));
+            }
+            Err(error) => {
+                return Err(Error::refused(format!(
+                    "cannot inspect workspace state directory '{}': {error}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(Error::refused(format!(
+        "could not find a free rustwrap workspace state directory for '{}'",
+        workspace.display()
+    )))
 }
 
 fn claim_workspace_state(
@@ -741,6 +924,71 @@ mod tests {
     }
 
     #[test]
+    fn inspection_is_read_only_and_reports_seed_metadata() {
+        let fixture = Fixture::new("state-inspect");
+        let state_base = PathBuf::from(
+            fixture
+                .host
+                .xdg_state_home
+                .as_ref()
+                .expect("fixture sets XDG_STATE_HOME"),
+        );
+        let expected_location = state_base
+            .join("rustwrap/workspaces")
+            .join(workspace_key(&fixture.workspace));
+
+        let before = inspect_dsh_state(&fixture.host, &fixture.context, &fixture.sandbox_home)
+            .expect("inspection should succeed");
+        assert!(!before.initialized());
+        assert_eq!(before.location(), expected_location);
+        assert!(!before.seed_current());
+        assert!(!before.private_dsh_home_exists());
+        assert!(before.host_dsh_home_exists());
+        assert_eq!(before.host_dsh_home(), fixture.source_home);
+        assert!(
+            !state_base.join("rustwrap").exists(),
+            "inspection must not create the state tree"
+        );
+
+        prepare_dsh_state(&fixture.host, &fixture.context, &fixture.sandbox_home)
+            .expect("state should prepare");
+        let after = inspect_dsh_state(&fixture.host, &fixture.context, &fixture.sandbox_home)
+            .expect("inspection should succeed");
+        assert!(after.initialized());
+        assert_eq!(after.location(), fixture.state_dir());
+        assert!(after.seed_current());
+        assert!(after.private_dsh_home_exists());
+        assert_eq!(after.private_dsh_home(), fixture.private_dsh_home());
+    }
+
+    #[test]
+    fn inspection_plans_the_same_suffix_the_launch_would_choose() {
+        let fixture = Fixture::new("state-inspect-collision");
+        let state_base = PathBuf::from(
+            fixture
+                .host
+                .xdg_state_home
+                .as_ref()
+                .expect("fixture sets XDG_STATE_HOME"),
+        );
+        let workspaces = state_base.join("rustwrap/workspaces");
+        let key = workspace_key(&fixture.workspace);
+        let occupied = workspaces.join(&key);
+        fs::create_dir_all(&occupied).unwrap();
+        fs::write(occupied.join(WORKSPACE_RECORD), b"/another/workspace").unwrap();
+
+        let inspection = inspect_dsh_state(&fixture.host, &fixture.context, &fixture.sandbox_home)
+            .expect("inspection should succeed");
+        let planned = workspaces.join(format!("{key}-1"));
+        assert!(!inspection.initialized());
+        assert_eq!(inspection.location(), planned);
+        assert!(
+            !planned.exists(),
+            "inspection must not claim the next state directory"
+        );
+    }
+
+    #[test]
     fn seeds_only_allowlisted_data_privately_and_never_mounts_host_dsh() {
         let fixture = Fixture::new("state-seed");
         Fixture::populate_host_dsh(&fixture.source_home);
@@ -849,6 +1097,10 @@ mod tests {
             .err()
             .expect("workspace below the host DSH home should be refused");
         assert!(error.to_string().contains("host DSH home"), "{error}");
+        assert!(
+            error.to_string().contains("never mounts the host DSH home"),
+            "{error}"
+        );
 
         let containing = fixture.root.join("container");
         fs::create_dir_all(&containing).unwrap();
@@ -875,6 +1127,12 @@ mod tests {
             .err()
             .expect("workspace inside the sandbox DSH home should be refused");
         assert!(error.to_string().contains("sandbox DSH home"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("does not overlap the sandbox's private DSH home"),
+            "{error}"
+        );
     }
 
     #[test]

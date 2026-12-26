@@ -36,6 +36,11 @@ impl Error {
         matches!(self, Self::Usage(_))
     }
 
+    /// Whether the read-only doctor report can help explain this failure.
+    pub fn suggests_doctor(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Backend(_))
+    }
+
     /// Process exit code used by the binary for this error.
     pub fn exit_code(&self) -> u8 {
         if self.is_usage() { 2 } else { 1 }

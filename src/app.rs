@@ -1,5 +1,6 @@
 use crate::agent;
 use crate::cli::{self, Parsed, RunCommand, Task};
+use crate::doctor;
 use crate::error::Error;
 use crate::host;
 use crate::host::paths::compose_sandbox_path;
@@ -12,20 +13,34 @@ use std::path::Path;
 
 /// Run rustwrap from process arguments.
 ///
-/// Help and version requests return normally. A command invocation replaces
-/// the current process using the selected backend's prepared launch.
-pub fn run<I>(args: I) -> Result<(), Error>
+/// Help and version requests return 0. Doctor returns its read-only readiness
+/// status. A command invocation replaces the current process using the
+/// selected backend's prepared launch.
+pub fn run<I>(args: I) -> Result<u8, Error>
 where
     I: IntoIterator<Item = OsString>,
 {
     match cli::parse(args)? {
         Parsed::Help => {
             print!("{}", cli::HELP);
-            Ok(())
+            Ok(0)
         }
         Parsed::Version => {
             println!("rustwrap {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            Ok(0)
+        }
+        Parsed::Doctor(doctor_command) => {
+            let host = HostEnvironment::from_process();
+            let cwd = std::env::current_dir().map_err(|error| {
+                Error::refused(format!("cannot determine the current directory: {error}"))
+            })?;
+            let registry = BackendRegistry::builtin();
+            let backend = registry
+                .find(&doctor_command.sandbox)
+                .ok_or_else(|| unknown_backend_error(&doctor_command.sandbox, &registry))?;
+            let report = doctor::diagnose(backend, &host, &cwd, session::current_euid());
+            print!("{}", report.render());
+            Ok(report.exit_code())
         }
         Parsed::Run(run) => {
             let host = HostEnvironment::from_process();
@@ -38,7 +53,8 @@ where
             for warning in &prepared.warnings {
                 eprintln!("rustwrap: warning: {warning}");
             }
-            launch::exec(prepared.launch)
+            launch::exec(prepared.launch)?;
+            Ok(0)
         }
     }
 }
@@ -218,7 +234,7 @@ fn unknown_backend_error(name: &str, registry: &BackendRegistry) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::SandboxBackend;
+    use crate::sandbox::{BackendProbe, SandboxBackend};
     use crate::test_support::{TestDir, host_environment};
     use std::cell::RefCell;
     use std::process::Command;
@@ -233,6 +249,10 @@ mod tests {
     impl SandboxBackend for RecordingBackend {
         fn name(&self) -> &str {
             self.name
+        }
+
+        fn probe(&self, _workspace: &Path) -> Result<BackendProbe, Error> {
+            Ok(BackendProbe::ready("recording backend is ready"))
         }
 
         fn prepare(&self, session: &Session) -> Result<PreparedLaunch, Error> {

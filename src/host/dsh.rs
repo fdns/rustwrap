@@ -66,8 +66,9 @@ pub fn effective_host_dsh_home(
     };
     if !path.is_absolute() {
         return Err(Error::refused(format!(
-            "DSH_HOME '{}' must be an absolute path",
-            path.display()
+            "DSH_HOME '{}' must be an absolute path; set it to an absolute path or unset it to \
+             use the host home's .dsh directory",
+            path.display(),
         )));
     }
     Ok(path)
@@ -80,7 +81,10 @@ pub fn resolve_runtime(
     context: &SessionContext,
 ) -> Result<DshRuntime, Error> {
     let path = host.path.as_deref().ok_or_else(|| {
-        Error::backend("cannot find Node and DSH because PATH is not set in the host environment")
+        Error::backend(
+            "cannot find Node and DSH because PATH is not set in the host environment; run \
+             rustwrap from a shell with PATH set",
+        )
     })?;
 
     let node = find_host_executable(NODE, path, context.workspace())?;
@@ -455,8 +459,9 @@ fn shared_agents_home(
             let path = PathBuf::from(value);
             if !path.is_absolute() {
                 return Err(Error::refused(format!(
-                    "DSH_AGENTS_HOME '{}' must be an absolute path",
-                    path.display()
+                    "DSH_AGENTS_HOME '{}' must be an absolute path; set it to an absolute path or \
+                     unset it to use the host home's .agents directory",
+                    path.display(),
                 )));
             }
             path
@@ -467,8 +472,8 @@ fn shared_agents_home(
     match fs::metadata(&path) {
         Ok(metadata) if metadata.is_dir() => Ok(Some(path)),
         Ok(_) => Err(Error::refused(format!(
-            "DSH_AGENTS_HOME '{}' is not a directory",
-            path.display()
+            "DSH_AGENTS_HOME '{}' is not a directory; update DSH_AGENTS_HOME or unset it",
+            path.display(),
         ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::refused(format!(
@@ -692,6 +697,21 @@ mod tests {
             .err()
             .expect("relative DSH_AGENTS_HOME should fail");
         assert!(error.to_string().contains("must be an absolute path"));
+        assert!(error.to_string().contains("unset it"));
+    }
+
+    #[test]
+    fn refuses_a_relative_dsh_home_with_seed_source_guidance() {
+        let fixture = Fixture::new("host-dsh-relative-home");
+        let mut host = fixture.host.clone();
+        host.dsh_home = Some(OsString::from("relative/dsh"));
+        let context = SessionContext::prepare(&fixture.workspace, &host, 1000).unwrap();
+
+        let error =
+            effective_host_dsh_home(&host, &context).expect_err("relative DSH_HOME should fail");
+        assert!(error.to_string().contains("must be an absolute path"));
+        assert!(error.to_string().contains("unset it"));
+        assert!(error.to_string().contains("host home's .dsh"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::error::Error;
 use crate::session::Session;
 use std::fmt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 mod bwrap;
@@ -42,6 +43,24 @@ impl PreparedLaunch {
     }
 }
 
+/// A successful read-only probe of a backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendProbe {
+    summary: String,
+}
+
+impl BackendProbe {
+    pub fn ready(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+        }
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+}
+
 /// A swappable isolation implementation.
 ///
 /// A backend receives a backend-neutral session and returns the process to
@@ -49,6 +68,11 @@ impl PreparedLaunch {
 /// construct backend flags.
 pub trait SandboxBackend {
     fn name(&self) -> &str;
+
+    /// Perform a read-only readiness check for this backend without starting
+    /// a session. `workspace` is used for the same safe executable lookup as
+    /// a real launch; the probe must never execute project or agent code.
+    fn probe(&self, workspace: &Path) -> Result<BackendProbe, Error>;
 
     fn prepare(&self, session: &Session) -> Result<PreparedLaunch, Error>;
 }

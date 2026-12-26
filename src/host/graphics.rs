@@ -62,6 +62,56 @@ impl GraphicsProvision {
     }
 }
 
+/// Read-only view of the graphics candidates on the host.
+///
+/// Unlike [`provision`], this never turns the inventory into session mounts and
+/// does not fail when nothing usable is present. Diagnostic callers use it to
+/// report both available and unavailable resources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicsInspection {
+    gpu_devices: Vec<PathBuf>,
+    x11_display: Option<OsString>,
+    x11_socket: Option<PathBuf>,
+    x11_authority: Option<PathBuf>,
+    wayland_display: Option<OsString>,
+    wayland_socket: Option<PathBuf>,
+    warnings: Vec<String>,
+}
+
+impl GraphicsInspection {
+    pub fn gpu_devices(&self) -> &[PathBuf] {
+        &self.gpu_devices
+    }
+
+    pub fn x11_display(&self) -> Option<&OsStr> {
+        self.x11_display.as_deref()
+    }
+
+    pub fn x11_socket(&self) -> Option<&Path> {
+        self.x11_socket.as_deref()
+    }
+
+    pub fn x11_authority(&self) -> Option<&Path> {
+        self.x11_authority.as_deref()
+    }
+
+    pub fn wayland_display(&self) -> Option<&OsStr> {
+        self.wayland_display.as_deref()
+    }
+
+    pub fn wayland_socket(&self) -> Option<&Path> {
+        self.wayland_socket.as_deref()
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    pub fn usable(&self) -> bool {
+        !self.gpu_devices.is_empty() || self.x11_socket.is_some() || self.wayland_socket.is_some()
+    }
+}
+
 /// Discover host GPU/display resources and plan their exposure.
 ///
 /// The caller invokes this only when `--graphics` was requested. The function
@@ -72,6 +122,34 @@ pub fn provision(
     context: &SessionContext,
 ) -> Result<GraphicsProvision, Error> {
     plan(scan(host, context))
+}
+
+/// Inspect graphics candidates without creating a session or modifying state.
+pub fn inspect(host: &HostEnvironment, context: &SessionContext) -> GraphicsInspection {
+    let inventory = scan(host, context);
+    let mut x11_display = None;
+    let mut x11_socket = None;
+    let mut x11_authority = None;
+    if let Some(x11) = inventory.x11 {
+        x11_display = Some(x11.display);
+        x11_socket = Some(x11.socket);
+        x11_authority = x11.authority;
+    }
+    let mut wayland_display = None;
+    let mut wayland_socket = None;
+    if let Some(wayland) = inventory.wayland {
+        wayland_display = Some(wayland.display);
+        wayland_socket = Some(wayland.socket);
+    }
+    GraphicsInspection {
+        gpu_devices: inventory.gpu_devices,
+        x11_display,
+        x11_socket,
+        x11_authority,
+        wayland_display,
+        wayland_socket,
+        warnings: inventory.warnings,
+    }
 }
 
 #[derive(Default)]

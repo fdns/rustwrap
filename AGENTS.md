@@ -9,6 +9,7 @@ Instructions for AI coding agents working in this repository. Read this before c
 Current public commands are in `src/cli.rs`. Wrapper flags must precede the subcommand:
 
 ```text
+rustwrap [--sandbox bwrap] doctor
 rustwrap [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
 rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
 ```
@@ -34,6 +35,7 @@ The integration tests form one target, `e2e`, compiled from `tests/e2e/main.rs`.
 New behavior needs focused unit tests. Integration coverage belongs in the matching suite module under `tests/e2e/`:
 
 - `tests/e2e/core.rs`: core isolation, mounts, environment, signals.
+- `tests/e2e/doctor.rs`: read-only doctor output, fixture Node/DSH discovery, and no state writes.
 - `tests/e2e/dsh.rs`: DSH runtime, state, Web startup, and fixture DSH behavior.
 - `tests/e2e/rust.rs`: Cargo/Rustup access and read-only Rustup behavior.
 - `tests/e2e/graphics.rs`: Wayland fixture exposure and no-flag behavior.
@@ -61,19 +63,24 @@ CLI -> app orchestration -> agent policy + host provisioning + state
     -> validated Session -> selected sandbox backend
 ```
 
+`doctor` is a separate path: CLI -> app -> selected backend probe plus read-only host inspection. It never enters agent planning, state preparation, or launch.
+
 Module boundaries:
 
-- `cli.rs`: wrapper options, subcommands, help. Everything after `dsh` is a DSH argument; everything after `exec` is the command.
-- `app.rs`: selects the backend, calls agent/host/state provisioning, collects warnings, composes the session.
+- `cli.rs`: wrapper options, subcommands, help. Everything after `dsh` is a DSH argument; everything after `exec` is the command. `doctor` takes only the wrapper backend option.
+- `app.rs`: selects the backend, calls agent/host/state provisioning, collects warnings, composes the session. It also dispatches the read-only doctor report and its exit status.
+- `doctor.rs`: read-only readiness report. Calls the backend probe and host/agent inspection; must not prepare state, seed, lock, launch, open a browser, or write.
 - `agent/dsh.rs`: DSH-specific launch semantics. It must not discover host Node/DSH/Cargo paths or construct Bubblewrap flags.
 - `host/*`: host discovery and provisioning. Modules produce typed mounts, environment values, and warnings. They must not construct Bubblewrap flags.
 - `session.rs`: validated workspace/home, environment composition, mount kinds, IPC policy, path guards. Final sessions are built here.
-- `sandbox/mod.rs`: backend contract and registry.
-- `sandbox/bwrap.rs`: the only place that owns Bubblewrap arguments, mounts, namespaces, and cleanup flags.
-- `host/state.rs`: private per-workspace state and DSH seed-once behavior.
+- `sandbox/mod.rs`: backend contract, including the fail-closed read-only `probe`, and registry.
+- `sandbox/bwrap.rs`: the only place that owns Bubblewrap arguments, mounts, namespaces, and cleanup flags. Its probe reuses the launch namespace flags and executes only a trusted host no-op.
+- `host/state.rs`: private per-workspace state and DSH seed-once behavior. `inspect_dsh_state` is the read-only diagnostic view and must not create, seed, or lock.
 - `launch.rs`: direct process replacement.
 
 If you add a host resource or mount, give it the narrowest appropriate type/constructor, validate it in `session.rs` and again in the backend, and test both acceptance and refusal. Do not add DSH-specific conditionals to the Bubblewrap backend.
+
+To add a backend, implement `SandboxBackend` (`name`, a fail-closed read-only `probe`, and `prepare`), keep executable resolution and isolation flags inside its backend module, register it in `BackendRegistry`, and make sure `doctor` reports its probe. Do not add backend-specific behavior to agents or host provisioning.
 
 DSH's own command sandbox is deliberately disabled with `DSH_PERMISSION_MODE=danger-full-access`; the outer Bubblewrap sandbox is the host boundary. Do not re-enable DSH's inner sandbox or add wrapper approvals without addressing that its inner sandbox hides GPU/X11 and makes shared paths read-only.
 
@@ -99,6 +106,7 @@ Treat these as the project's security contract:
 - The private DSH home is the `dsh/` directory in that state. It is mounted read-write at the sandbox's `$HOME/.dsh`.
 - Seed once, without overwriting later changes. Seed only `.credentials.yaml`, `.env`, the home-level `cordis.patch.yml`, the Web profile's `cordis.patch.yml`, `AGENTS.md`, and `skills/`. Never copy sessions, storages, cache, logs, package manifests, node_modules, or other profiles.
 - The host DSH home is a seed source only and is never mounted.
+- Use `host::state::inspect_dsh_state` for diagnostics. It must stay read-only and must not create, seed, or lock state.
 - Credentials copied into the private home are readable by the sandboxed DSH and its agent; DSH needs them. Protect the host original, not the copy.
 - Seeding is locked; whole-session concurrency against one workspace is not locked. Say so rather than claiming otherwise.
 - For SHA-256 use the `sha2` crate rather than a local implementation. In general, use established crates for cryptographic primitives. Keep known-answer tests and byte-for-byte compatibility when changing the implementation.
@@ -109,6 +117,7 @@ Treat these as the project's security contract:
 - Display/GPU environment must not leak into default sessions. `--graphics` is a wrapper flag before the subcommand; a trailing `dsh --graphics` belongs to DSH.
 - Do not parse or auto-open DSH's launch URL. The host browser opens the printed URL.
 - Expose Rust by default when the host has it. Missing/incomplete Rust is a warning, not a launch blocker for DSH. The shared Cargo home is intentional; Rustup stays read-only.
+- `rustwrap doctor` is read-only: it probes the selected backend, workspace, DSH/Node compatibility, optional Rust and graphics, and DSH private state without launching DSH, opening a browser, seeding or locking state, or writing rustwrap files; it does not build or fetch. Required checks determine exit 0/1; optional gaps and uninitialized state do not fail; usage errors remain 2. `--graphics` is invalid with doctor, and there is no JSON mode.
 - Environment values for the sandbox come from typed session provisioning. Do not pass arbitrary host variables through, and do not add generic passthrough flags without a security review.
 
 ## Dependencies and style

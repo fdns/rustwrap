@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod app;
 pub mod cli;
+pub mod doctor;
 pub mod error;
 pub mod host;
 pub mod launch;

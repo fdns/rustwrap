@@ -40,7 +40,7 @@ impl DshPlan {
 
 /// Apply DSH wrapper policy without discovering any host runtime paths.
 pub fn plan(args: &[OsString], context: &SessionContext, host: &HostEnvironment) -> DshPlan {
-    let state_home = context.home().join(DSH_HOME_DIR);
+    let state_home = private_home(context);
     let mut environment: BTreeMap<String, OsString> = BTreeMap::new();
     for name in FORWARDED_DSH_ENV {
         if let Some(value) = host.dsh_env.get(*name) {
@@ -57,6 +57,11 @@ pub fn plan(args: &[OsString], context: &SessionContext, host: &HostEnvironment)
         environment,
         state_home,
     }
+}
+
+/// The private DSH home path inside the sandbox.
+pub fn private_home(context: &SessionContext) -> PathBuf {
+    context.home().join(DSH_HOME_DIR)
 }
 
 fn shape_args(args: &[OsString]) -> Vec<OsString> {

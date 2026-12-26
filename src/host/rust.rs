@@ -31,6 +31,7 @@ pub struct RustProvision {
     path_entries: Vec<PathBuf>,
     mounts: Vec<BindMount>,
     warnings: Vec<String>,
+    rust_available: bool,
 }
 
 impl RustProvision {
@@ -48,6 +49,10 @@ impl RustProvision {
 
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    pub fn available(&self) -> bool {
+        self.rust_available
     }
 
     pub fn into_parts(
@@ -96,6 +101,7 @@ impl RustProvision {
     }
 
     fn merge(&mut self, other: RustProvision) {
+        self.rust_available |= other.rust_available;
         self.environment.extend(other.environment);
         for path in other.path_entries {
             if !self.path_entries.contains(&path) {
@@ -131,6 +137,7 @@ fn provision_with_system_roots(
 
     let mut rust = RustProvision::default();
     if plan_rust(host, context, system_roots, &mut rust) {
+        rust.rust_available = true;
         result.merge(rust);
     } else {
         // Do not expose a partially configured Rust runtime. Keep the
@@ -583,6 +590,7 @@ mod tests {
         let context = context(&host, &workspace);
 
         let provision = provision(&host, &context);
+        assert!(provision.available());
         assert!(provision.warnings().is_empty(), "{}", warnings(&provision));
 
         let cargo_home = fs::canonicalize(cargo_home).unwrap();
@@ -786,6 +794,7 @@ mod tests {
         let context = context(&host, &workspace);
 
         let provision = provision(&host, &context);
+        assert!(!provision.available());
         assert!(provision.mounts().is_empty());
         assert!(provision.environment().is_empty());
         assert!(provision.path_entries().is_empty());
@@ -859,6 +868,7 @@ mod tests {
         let context = context(&host, &workspace);
 
         let provision = provision(&host, &context);
+        assert!(!provision.available());
         assert!(provision.mounts().is_empty());
         assert!(provision.environment().is_empty());
         assert!(provision.path_entries().is_empty());
@@ -878,6 +888,7 @@ mod tests {
         let context = context(&host, &workspace);
 
         let provision = provision(&host, &context);
+        assert!(!provision.available());
         assert!(provision.mounts().is_empty());
         assert!(provision.environment().is_empty());
         assert!(provision.path_entries().is_empty());
@@ -901,6 +912,7 @@ mod tests {
         let context = context(&host, &workspace);
 
         let provision = provision(&host, &context);
+        assert!(provision.available());
         assert!(
             warnings(&provision).contains("Host Cargo home"),
             "{}",

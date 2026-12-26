@@ -37,6 +37,7 @@ Run rustwrap from the project directory that should become the sandbox workspace
 
 ```sh
 cd ~/src/my-project
+rustwrap doctor   # optional, read-only readiness check
 rustwrap dsh
 ```
 
@@ -72,6 +73,7 @@ The current directory must be a project directory. rustwrap refuses `/`, the hom
 ## Commands and arguments
 
 ```text
+rustwrap [--sandbox bwrap] doctor
 rustwrap [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
 rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
 ```
@@ -79,14 +81,53 @@ rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
 Wrapper options:
 
 - `--sandbox bwrap` — select the sandbox backend. `bwrap` is the only implemented value and the default.
-- `--graphics` — expose available host GPU and display resources. Off by default.
+- `--graphics` — expose available host GPU and display resources for `dsh` or `exec`. Off by default; not accepted by `doctor`.
 - `--help` / `-h`, `--version` / `-V`.
 
-Everything after `dsh` belongs to DSH. Everything after `exec` (after an optional single `--`) belongs to the command and is passed through unchanged. Use `rustwrap --help` for wrapper help; `rustwrap dsh --help` runs DSH's own help.
+Everything after `dsh` belongs to DSH. Everything after `exec` (after an optional single `--`) belongs to the command and is passed through unchanged. `doctor` takes no launch arguments. Use `rustwrap --help` for wrapper help; `rustwrap dsh --help` runs DSH's own help.
 
 The wrapper replaces itself with the sandbox process. Output, input, signals, and the child's exit status are therefore inherited naturally. Pre-launch failures exit non-zero (usage errors use status 2); after launch, the command's status is what you see.
 
 The current directory is the workspace. There is no configuration file and no arbitrary host-mount option.
+
+## Diagnostics
+
+```sh
+rustwrap doctor
+```
+
+`rustwrap doctor` is a read-only readiness check for the current project directory. Use it after installing rustwrap, before a first `rustwrap dsh` session, after changing Node, DSH, Rust, or graphics setup, or when a launch fails. It does not start DSH, open a browser, seed or lock DSH state, or write rustwrap files; it does not build or fetch packages. Its only child processes are a minimal Bubblewrap no-op probe using the backend's namespace flags and, when DSH declares an engine constraint, `node --version`.
+
+The report covers:
+
+- **Sandbox backend** — resolves the selected backend's executable with the same path rules as a launch and runs a minimal no-op probe. A missing executable or blocked user namespace fails the check.
+- **Workspace** — validates the current directory and shows the canonical workspace. The filesystem root, the home directory, its ancestors, and protected system trees are refused.
+- **DSH** — resolves the host `node` and `dsh`, shows their paths, and reports whether Node is accepted for the installed DSH, checking declared `engines.node` constraints when supported. Missing or incompatible Node/DSH fails the check.
+- **DSH private state** — shows the workspace state location (or where the first run would create it), whether it is initialized, whether the seed marker is current, the private DSH home, and the host DSH home used as the seed source. An uninitialized state is informational; an overlap with either DSH home, or unreadable state metadata, is a failure.
+- **Rust (optional)** — reports whether a host Rust runtime is available and the Cargo and Rustup home paths that would be shared. Missing or incomplete Rust is a warning.
+- **Graphics (optional)** — reports detected GPU device nodes and X11/Wayland candidates, including socket and Xauthority paths. Missing graphics is a warning. The section is always printed and does not require `--graphics`.
+
+The required checks for a full `rustwrap dsh` setup are backend readiness, a usable workspace, DSH/Node discovery and compatibility, and DSH private-state safety (no workspace/DSH-home overlap and readable seed metadata when state exists). `rustwrap doctor` exits 0 when those required checks pass, 1 when any required check fails (the other sections are still printed), and 2 for usage errors. Missing or incomplete Rust, missing graphics resources, and uninitialized private state are reported but do not make it fail. A host without DSH can still use `rustwrap exec`; doctor exits 1 there because it checks `dsh` readiness. `--graphics` is not valid with `doctor`, and there is no JSON output mode. The report never prints credential contents, Xauthority contents, or DSH launch URLs.
+
+## Host-side smoke checks
+
+Run these from an ordinary host shell in the project directory. A development shell that is itself inside Bubblewrap may mask `/dev`, `/tmp`, or display sockets and is not a substitute for the host.
+
+```sh
+# DSH Web: open the printed URL on the host, then stop the session
+rustwrap doctor
+rustwrap dsh
+
+# Rust/Cargo exposure
+rustwrap exec -- cargo --version
+rustwrap exec -- rustc --version
+
+# Graphics exposure (use whichever diagnostic tools the host has)
+rustwrap --graphics exec -- vulkaninfo --summary
+rustwrap --graphics exec -- glxinfo -B
+```
+
+`rustwrap doctor` alone never starts DSH. The DSH Web launch is the real smoke test; the printed URL is sensitive. The Cargo and graphics commands prove sandbox exposure only; they do not test model provider credentials, network reachability, or GPU driver internals. If a diagnostic tool is missing, install it on the host or use an equivalent one.
 
 ## DeepSeek Harness
 
@@ -148,6 +189,8 @@ done
 ```
 
 Only first-time seeding is locked. Do not run multiple DSH sessions for the same workspace concurrently; their private state is shared and DSH's own concurrent-write expectations still apply. Credentials in the private DSH home are readable by the sandboxed DSH and its agent because DSH needs them; the host original is what is protected.
+
+To inspect a workspace's private-state location and seed marker without changing either, run `rustwrap doctor`; see [Diagnostics](#diagnostics).
 
 ## Rust, Cargo, and Git
 
@@ -236,6 +279,7 @@ If you need to contain actively hostile code against kernel, network, or credent
 
 ## Troubleshooting
 
+- **Unsure which prerequisite is missing** — run `rustwrap doctor` from the project directory. It separates required backend, workspace, DSH/Node, and DSH-state checks from optional Rust and graphics checks, reports the failing area, and never starts a session.
 - **`bubblewrap executable 'bwrap' was not found on PATH`** — install Bubblewrap and make it available on the host `PATH`.
 - **Bubblewrap fails with a namespace error** — unprivileged user namespaces are disabled or blocked by host policy. Check with `bwrap --ro-bind / / -- /bin/true`. rustwrap will not fall back to running unsandboxed.
 - **`dsh` or `node` cannot be found** — install DSH and Node for the same user so they resolve from the host `PATH`. rustwrap does not use `npx` to install them.
@@ -260,9 +304,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The integration tests are one target compiled from `tests/e2e/main.rs`, split into `core`, `dsh`, `graphics`, and `rust` modules; shared fixture helpers live in `tests/utils/` and are not a separate target. Run only that target with `cargo test --test e2e`, or filter a module with, for example, `cargo test --test e2e dsh::`.
+The integration tests are one target compiled from `tests/e2e/main.rs`, split into `core`, `doctor`, `dsh`, `graphics`, and `rust` modules; shared fixture helpers live in `tests/utils/` and are not a separate target. Run only that target with `cargo test --test e2e`, or filter a module with, for example, `cargo test --test e2e dsh::`.
 
 Several test suites self-skip unless their host prerequisites are available. Use `cargo test -- --nocapture` when you need to see which suites were skipped. The tests start real DSH Web and exercise private DSH state, but they do not call model providers or use real host DSH credentials. Graphics tests use fixture sockets; real GPU and X11 MIT-SHM behavior must be validated from an ordinary host shell.
+
+The `doctor` suite uses a fixture Node/DSH tree and checks that diagnostics neither launch DSH nor create or seed private state.
 
 The development shell may itself be inside Bubblewrap, with host `/dev` and `/tmp` masked and the real host home read-only. Use temporary HOME, state, workspace, socket, Cargo, and fixture directories. Do not modify real host Cargo, Rustup, Git, DSH, or display state from tests. If the host Cargo home is read-only, point `CARGO_HOME` at a writable temporary cache to fetch/build dependencies rather than changing the host cache.
 

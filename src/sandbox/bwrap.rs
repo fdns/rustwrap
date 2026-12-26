@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::sandbox::{PreparedLaunch, SandboxBackend};
+use crate::sandbox::{BackendProbe, PreparedLaunch, SandboxBackend};
 use crate::session::{
     BindMount, IpcPolicy, MountAccess, MountKind, SANDBOX_RESERVED_ROOTS, Session,
     is_display_socket_path, is_graphics_device_target,
@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const BWRAP: &str = "bwrap";
 const MERGED_ROOTS: &[&str] = &["/bin", "/sbin", "/lib", "/lib64"];
@@ -82,20 +82,63 @@ impl SandboxBackend for BubblewrapBackend {
         "bwrap"
     }
 
+    fn probe(&self, workspace: &Path) -> Result<BackendProbe, Error> {
+        let program = self.resolve_program(workspace)?;
+        let mut command = Command::new(&program);
+        add_isolation_flags(&mut command, true);
+        command
+            .arg("--ro-bind")
+            .arg("/")
+            .arg("/")
+            .arg("--")
+            .arg("/bin/true");
+        // The probe must not inherit host secrets. It executes only the
+        // trusted host no-op above, not project or agent code.
+        command.env_clear();
+        command.env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let output = command.output().map_err(|error| {
+            Error::backend(format!(
+                "cannot execute Bubblewrap at '{}': {error}; check that it is a working executable",
+                program.display()
+            ))
+        })?;
+        if output.status.success() {
+            return Ok(BackendProbe::ready(format!(
+                "Bubblewrap at '{}' can create the namespaces used by rustwrap",
+                program.display()
+            )));
+        }
+
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        let mut message = format!(
+            "Bubblewrap at '{}' could not start with the required namespaces ({})",
+            program.display(),
+            output.status
+        );
+        if !detail.is_empty() {
+            message.push_str("; bwrap said: ");
+            message.push_str(detail);
+        }
+        message.push_str(
+            "; check that unprivileged user namespaces are enabled and allowed by host policy",
+        );
+        Err(Error::backend(message))
+    }
+
     fn prepare(&self, session: &Session) -> Result<PreparedLaunch, Error> {
         let program = self.resolve_program(session.workspace())?;
         let mut command = Command::new(program);
 
-        command.args([
-            "--unshare-user",
-            "--unshare-pid",
-            "--unshare-uts",
-            "--unshare-cgroup-try",
-            "--die-with-parent",
-        ]);
-        if session.ipc_policy() == IpcPolicy::Private {
-            command.arg("--unshare-ipc");
-        }
+        add_isolation_flags(&mut command, session.ipc_policy() == IpcPolicy::Private);
 
         add_root_mounts(&mut command)?;
 
@@ -126,6 +169,19 @@ impl SandboxBackend for BubblewrapBackend {
         command.args(session.command());
 
         Ok(PreparedLaunch::new(command))
+    }
+}
+
+fn add_isolation_flags(command: &mut Command, ipc_private: bool) {
+    command.args([
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--die-with-parent",
+    ]);
+    if ipc_private {
+        command.arg("--unshare-ipc");
     }
 }
 
@@ -928,8 +984,79 @@ mod tests {
         assert!(validate_extra_mount_target(&widened_sysfs, &session).is_err());
     }
 
+    #[test]
+    fn probe_uses_the_namespace_set_without_exposing_network() {
+        let directory = TestDir::new("bwrap-probe-args");
+        let program = directory.path().join("bwrap");
+        let capture = directory.path().join("args");
+        write_script(
+            &program,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                capture.display()
+            ),
+        );
+        let workspace = directory.dir("workspace");
+
+        let probe = BubblewrapBackend::with_program(program)
+            .probe(&workspace)
+            .expect("the probe script should report success");
+
+        assert!(probe.summary().contains("namespaces used by rustwrap"));
+        let captured = fs::read_to_string(&capture).expect("probe arguments should be captured");
+        let args: Vec<String> = captured.lines().map(str::to_owned).collect();
+        for flag in [
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+            "--die-with-parent",
+            "--unshare-ipc",
+        ] {
+            assert!(
+                args.iter().any(|argument| argument == flag),
+                "missing {flag}: {args:?}"
+            );
+        }
+        assert!(
+            sequence_position(&args, &["--ro-bind", "/", "/"]).is_some(),
+            "probe should avoid host writes: {args:?}"
+        );
+        assert!(
+            sequence_position(&args, &["--", "/bin/true"]).is_some(),
+            "probe should execute only a no-op: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|argument| argument == "--unshare-net"),
+            "the backend shares the host network: {args:?}"
+        );
+    }
+
+    #[test]
+    fn probe_fails_closed_when_namespaces_are_unavailable() {
+        let directory = TestDir::new("bwrap-probe-failure");
+        let program = directory.path().join("bwrap");
+        write_script(
+            &program,
+            "#!/bin/sh\nprintf 'namespace creation denied\\n' >&2\nexit 42\n",
+        );
+        let workspace = directory.dir("workspace");
+
+        let error = BubblewrapBackend::with_program(program)
+            .probe(&workspace)
+            .expect_err("a failed namespace probe must be reported");
+        let message = error.to_string();
+        assert!(message.contains("could not start with the required namespaces"));
+        assert!(message.contains("namespace creation denied"));
+        assert!(message.contains("unprivileged user namespaces"));
+    }
+
     fn write_executable(path: &Path) {
-        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        write_script(path, "#!/bin/sh\nexit 0\n");
+    }
+
+    fn write_script(path: &Path, contents: &str) {
+        fs::write(path, contents).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

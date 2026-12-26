@@ -7,14 +7,22 @@ pub const HELP: &str = "\
 rustwrap - run an AI agent or command in a sandbox
 
 USAGE:
+    rustwrap [--sandbox bwrap] doctor
     rustwrap [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
     rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
 
 OPTIONS:
     --sandbox <NAME>   Sandbox backend to use (default: bwrap)
-    --graphics         Expose host GPU and display resources (X11, Wayland)
+    --graphics         Expose host GPU/display resources for dsh or exec
     -h, --help         Print this help
     -V, --version      Print the version
+
+DOCTOR:
+    Print a read-only readiness report for the selected backend and current
+    directory: workspace, DSH/Node, optional Rust, optional graphics, and DSH
+    private state. It does not start DSH, open a browser, or seed state.
+    Exits 0 when required checks pass, 1 when a required check fails, and 2
+    for usage errors.
 
 DSH:
     Run DeepSeek Harness inside the sandbox. With no arguments the Web profile
@@ -40,8 +48,15 @@ passed to the command unchanged; arguments after 'dsh' are DSH arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parsed {
     Run(RunCommand),
+    Doctor(DoctorCommand),
     Help,
     Version,
+}
+
+/// Arguments for the read-only diagnostics command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCommand {
+    pub sandbox: String,
 }
 
 /// The arguments for one command launch inside the selected backend.
@@ -107,6 +122,20 @@ where
             }));
         }
 
+        if argument == "doctor" {
+            if graphics {
+                return Err(Error::usage(
+                    "'--graphics' applies only to 'dsh' and 'exec'",
+                ));
+            }
+            if index + 1 != args.len() {
+                return Err(Error::usage("'doctor' does not accept arguments"));
+            }
+            return Ok(Parsed::Doctor(DoctorCommand {
+                sandbox: sandbox.unwrap_or_else(|| DEFAULT_SANDBOX.to_owned()),
+            }));
+        }
+
         if argument == "--graphics" {
             if graphics {
                 return Err(Error::usage("'--graphics' may be given only once"));
@@ -165,8 +194,7 @@ where
     }
 
     Err(Error::usage(
-        "missing command; expected 'rustwrap [--sandbox bwrap] [--graphics] dsh [ARGS...]' or \
-         'rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]'",
+        "missing command; expected 'doctor', 'dsh [ARGS...]', or 'exec [--] COMMAND [ARGS...]'",
     ))
 }
 
@@ -183,6 +211,40 @@ mod tests {
             Parsed::Run(run) => run,
             other => panic!("expected a run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn doctor_takes_only_the_wrapper_backend_option() {
+        assert_eq!(
+            parse_strs(&["rustwrap", "doctor"]).unwrap(),
+            Parsed::Doctor(DoctorCommand {
+                sandbox: "bwrap".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_strs(&["rustwrap", "--sandbox", "bwrap", "doctor"]).unwrap(),
+            Parsed::Doctor(DoctorCommand {
+                sandbox: "bwrap".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_strs(&["rustwrap", "--sandbox=bwrap", "doctor"]).unwrap(),
+            Parsed::Doctor(DoctorCommand {
+                sandbox: "bwrap".to_owned(),
+            })
+        );
+        for args in [
+            vec!["rustwrap", "--graphics", "doctor"],
+            vec!["rustwrap", "doctor", "--help"],
+            vec!["rustwrap", "doctor", "extra"],
+        ] {
+            assert!(
+                parse_strs(&args).is_err(),
+                "doctor arguments should be rejected: {args:?}"
+            );
+        }
+        assert!(HELP.contains("rustwrap [--sandbox bwrap] doctor"));
+        assert!(HELP.contains("Exits 0 when required checks pass"));
     }
 
     #[test]

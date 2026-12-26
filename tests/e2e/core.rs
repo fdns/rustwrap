@@ -534,6 +534,10 @@ fn missing_bubblewrap_fails_closed_without_running_the_command() {
         "unexpected missing-bwrap diagnostic: {diagnostic:?}"
     );
     assert!(
+        diagnostic.contains("rustwrap doctor"),
+        "missing-bwrap diagnostic should point at the read-only doctor: {diagnostic:?}"
+    );
+    assert!(
         !marker.exists(),
         "the command ran even though Bubblewrap could not be found"
     );
