@@ -80,6 +80,8 @@ pub struct HostEnvironment {
     pub xdg_state_home: Option<OsString>,
     pub dsh_home: Option<OsString>,
     pub dsh_agents_home: Option<OsString>,
+    pub cargo_home: Option<OsString>,
+    pub rustup_home: Option<OsString>,
     /// DSH-relevant environment variables that may be forwarded. These can
     /// contain secrets, so this type intentionally does not implement Debug.
     pub dsh_env: BTreeMap<String, OsString>,
@@ -110,6 +112,8 @@ impl HostEnvironment {
             xdg_state_home: non_empty(get("XDG_STATE_HOME")),
             dsh_home: non_empty(get("DSH_HOME")),
             dsh_agents_home: non_empty(get("DSH_AGENTS_HOME")),
+            cargo_home: non_empty(get("CARGO_HOME")),
+            rustup_home: non_empty(get("RUSTUP_HOME")),
             dsh_env: forwarded,
         }
     }
@@ -791,6 +795,8 @@ mod tests {
             ("XDG_STATE_HOME", "/home/test/.state"),
             ("DSH_HOME", "/home/test/.dsh"),
             ("DSH_AGENTS_HOME", "/home/test/.agents"),
+            ("CARGO_HOME", "/home/test/.cargo"),
+            ("RUSTUP_HOME", "/home/test/.rustup"),
             ("DEEPSEEK_API_KEY", "secret-key"),
             ("DEEPSEEK_BASE_URL", "https://api.invalid"),
             ("HTTPS_PROXY", "http://proxy.invalid"),
@@ -818,6 +824,14 @@ mod tests {
             host.dsh_agents_home.as_deref(),
             Some(OsStr::new("/home/test/.agents"))
         );
+        assert_eq!(
+            host.cargo_home.as_deref(),
+            Some(OsStr::new("/home/test/.cargo"))
+        );
+        assert_eq!(
+            host.rustup_home.as_deref(),
+            Some(OsStr::new("/home/test/.rustup"))
+        );
         assert_eq!(host.dsh_env.len(), 5);
         assert_eq!(host.dsh_env.get("DEEPSEEK_API_KEY").unwrap(), "secret-key");
         assert_eq!(
@@ -835,6 +849,8 @@ mod tests {
         assert_eq!(host.dsh_env.get("NO_PROXY").unwrap(), "localhost");
         assert!(!host.dsh_env.contains_key("DEEPSEEK_SEARCH_BASE_URL"));
         assert!(!host.dsh_env.contains_key("DSH_PERMISSION_MODE"));
+        assert!(!host.dsh_env.contains_key("CARGO_HOME"));
+        assert!(!host.dsh_env.contains_key("RUSTUP_HOME"));
         assert!(!host.dsh_env.contains_key("UNRELATED_TOKEN"));
         assert!(!host.dsh_env.contains_key("AWS_SECRET_ACCESS_KEY"));
     }

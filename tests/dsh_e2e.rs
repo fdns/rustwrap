@@ -194,7 +194,46 @@ fn js_string(path: &Path) -> String {
     escaped
 }
 
-fn install_fixture_dsh(environment: &TestEnv, api_canary: &str) -> PathBuf {
+struct HostRust {
+    rustup_home: PathBuf,
+}
+
+fn find_host_tool(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(name))
+        .find(|candidate| {
+            fs::metadata(candidate).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+        .and_then(|candidate| fs::canonicalize(candidate).ok())
+}
+
+fn host_rust() -> Option<HostRust> {
+    find_host_tool("cargo")?;
+    find_host_tool("rustc")?;
+    let raw = match env::var_os("RUSTUP_HOME") {
+        Some(value) if !value.is_empty() => {
+            let path = PathBuf::from(value);
+            if !path.is_absolute() {
+                return None;
+            }
+            path
+        }
+        _ => PathBuf::from(env::var_os("HOME")?).join(".rustup"),
+    };
+    let rustup_home = fs::canonicalize(raw).ok()?;
+    let toolchains = fs::read_dir(rustup_home.join("toolchains")).ok()?;
+    if toolchains.flatten().any(|entry| entry.path().is_dir()) {
+        Some(HostRust { rustup_home })
+    } else {
+        None
+    }
+}
+
+fn install_fixture_dsh(environment: &TestEnv, api_canary: &str, probe_rust: bool) -> PathBuf {
     let install = environment.root.join("fixture-dsh");
     let node_modules = install.join("node_modules");
     let package = node_modules.join("@deepseek-ai/dsh");
@@ -204,17 +243,27 @@ fn install_fixture_dsh(environment: &TestEnv, api_canary: &str) -> PathBuf {
     let script = r#"
 const fs = require('fs');
 const path = require('path');
+const childProcess = require('child_process');
 const dshHome = process.env.DSH_HOME || '';
 const rows = [];
 function add(name, value) { rows.push(name + '=' + value); }
 add('dsh_home', dshHome);
 add('permission', process.env.DSH_PERMISSION_MODE || '');
+add('path', process.env.PATH || '');
 add('api_key_forwarded', process.env.DEEPSEEK_API_KEY === '__API_CANARY__' ? '1' : '0');
 add('unrelated_forwarded', Object.prototype.hasOwnProperty.call(process.env, 'UNRELATED_SECRET') ? '1' : '0');
 add('allowed_seed_visible', fs.existsSync(path.join(dshHome, 'AGENTS.md')) ? '1' : '0');
 add('host_history_in_sandbox_home', fs.existsSync(path.join(dshHome, 'sessions/session-canary.jsonl')) ? '1' : '0');
 add('host_dsh_source_visible', fs.existsSync(__HOST_DSH_SOURCE__) ? '1' : '0');
 add('host_ssh_visible', fs.existsSync(path.join(process.env.HOME || '', '.ssh/id_test')) ? '1' : '0');
+if (__PROBE_RUST__) {
+  try {
+    add('cargo_version', childProcess.execFileSync('cargo', ['--version'], { encoding: 'utf8' }).trim());
+    add('rustc_version', childProcess.execFileSync('rustc', ['--version'], { encoding: 'utf8' }).trim());
+  } catch (error) {
+    add('cargo_version', 'error');
+  }
+}
 let writable = '0';
 try {
   fs.writeFileSync(path.join(dshHome, 'fixture-dsh-ran'), 'ok');
@@ -226,7 +275,8 @@ fs.writeFileSync('report.txt', rows.join('\n') + '\n');
 "#;
     let script = script
         .replace("__API_CANARY__", api_canary)
-        .replace("__HOST_DSH_SOURCE__", &js_string(&environment.host_dsh));
+        .replace("__HOST_DSH_SOURCE__", &js_string(&environment.host_dsh))
+        .replace("__PROBE_RUST__", if probe_rust { "true" } else { "false" });
     let entrypoint = package.join("lib/bin.js");
     write_executable(&entrypoint, &script);
     symlink(
@@ -453,7 +503,7 @@ fn fixture_dsh_sees_private_state_and_only_forwarded_environment() {
     let environment = TestEnv::new("fixture-dsh");
     environment.populate_host_fixture();
     let api_canary = "not-a-real-dsh-key";
-    let fake_bin = install_fixture_dsh(&environment, api_canary);
+    let fake_bin = install_fixture_dsh(&environment, api_canary, false);
     let path = fake_path(&fake_bin, &environment.host_path);
 
     let output = environment
@@ -467,6 +517,10 @@ fn fixture_dsh_sees_private_state_and_only_forwarded_environment() {
         output.status.success(),
         "fixture DSH failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("rustwrap: warning:"),
+        "the test environment has no shared Rust toolchain, so a warning was expected"
     );
 
     let (fields, arguments) = read_report(&environment.workspace.join("report.txt"));
@@ -520,6 +574,132 @@ fn fixture_dsh_sees_private_state_and_only_forwarded_environment() {
             .host_dsh
             .join("sessions/session-canary.jsonl")
             .is_file()
+    );
+}
+
+#[test]
+fn fixture_dsh_gets_node_dsh_and_rust_on_path() {
+    if skip_if_unavailable("fixture_dsh_gets_node_dsh_and_rust_on_path", false) {
+        return;
+    }
+    let Some(host_rust) = host_rust() else {
+        eprintln!("skipping fixture_dsh_gets_node_dsh_and_rust_on_path: no Rustup toolchain");
+        return;
+    };
+    let environment = TestEnv::new("fixture-dsh-rust");
+    environment.populate_host_fixture();
+    let api_canary = "not-a-real-dsh-key";
+    let fake_bin = install_fixture_dsh(&environment, api_canary, true);
+    let path = fake_path(&fake_bin, &environment.host_path);
+    let cargo_home = environment.root.join("cargo-home");
+    fs::create_dir_all(&cargo_home).expect("create temporary Cargo home");
+
+    let output = environment
+        .command(&["dsh"])
+        .env("PATH", &path)
+        .env("DEEPSEEK_API_KEY", api_canary)
+        .env("CARGO_HOME", &cargo_home)
+        .env("RUSTUP_HOME", &host_rust.rustup_home)
+        .output()
+        .expect("run fixture DSH with Rust");
+    assert!(
+        output.status.success(),
+        "fixture DSH with Rust failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("rustwrap: warning:"),
+        "unexpected warning for a complete DSH+Rust environment: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (fields, arguments) = read_report(&environment.workspace.join("report.txt"));
+    assert_eq!(arguments, ["--profile", "web", "--port", "0", "--no-open"]);
+    assert!(
+        fields
+            .get("cargo_version")
+            .is_some_and(|version| version.starts_with("cargo ")),
+        "cargo was not runnable from the DSH path: {:?}",
+        fields.get("cargo_version")
+    );
+    assert!(
+        fields
+            .get("rustc_version")
+            .is_some_and(|version| version.starts_with("rustc ")),
+        "rustc was not runnable from the DSH path: {:?}",
+        fields.get("rustc_version")
+    );
+
+    let sandbox_path = fields.get("path").expect("fixture DSH should report PATH");
+    let entries: Vec<PathBuf> = env::split_paths(OsStr::new(sandbox_path)).collect();
+    let node_bin = find_host_tool("node")
+        .and_then(|node| node.parent().map(Path::to_path_buf))
+        .expect("Node binary directory");
+    let cargo_bin = find_host_tool("cargo")
+        .and_then(|cargo| cargo.parent().map(Path::to_path_buf))
+        .expect("Cargo binary directory");
+    assert!(
+        entries.contains(&node_bin),
+        "Node bin directory missing from DSH PATH: {sandbox_path}"
+    );
+    assert!(
+        entries.contains(&fs::canonicalize(&fake_bin).expect("canonical fixture DSH bin")),
+        "DSH bin directory missing from DSH PATH: {sandbox_path}"
+    );
+    assert!(
+        entries.contains(&cargo_bin),
+        "Cargo bin directory missing from DSH PATH: {sandbox_path}"
+    );
+    assert!(
+        entries.contains(&PathBuf::from("/usr/bin")),
+        "base sandbox PATH missing from DSH PATH: {sandbox_path}"
+    );
+}
+
+#[test]
+fn missing_rust_warns_but_still_runs_dsh() {
+    if skip_if_unavailable("missing_rust_warns_but_still_runs_dsh", false) {
+        return;
+    }
+    let environment = TestEnv::new("fixture-dsh-no-rust");
+    environment.populate_host_fixture();
+    let api_canary = "not-a-real-dsh-key";
+    let fake_bin = install_fixture_dsh(&environment, api_canary, false);
+
+    let runtime_bin = environment.root.join("runtime-only-bin");
+    fs::create_dir_all(&runtime_bin).expect("create restricted runtime bin");
+    for (name, source) in [
+        (
+            "bwrap",
+            find_host_tool("bwrap").expect("host bwrap for the test runtime"),
+        ),
+        (
+            "node",
+            find_host_tool("node").expect("host Node for the test runtime"),
+        ),
+        ("dsh", fake_bin.join("dsh")),
+    ] {
+        symlink(source, runtime_bin.join(name)).expect("link a test runtime tool");
+    }
+
+    let output = environment
+        .command(&["dsh"])
+        .env("PATH", &runtime_bin)
+        .output()
+        .expect("run fixture DSH without Rust");
+    assert!(
+        output.status.success(),
+        "a missing Rust toolchain must not stop DSH: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("rustwrap: warning:") && diagnostic.contains("Rust is unavailable"),
+        "missing Rust did not produce the expected warning: {diagnostic}"
+    );
+    assert!(
+        environment.workspace.join("report.txt").is_file(),
+        "the DSH process did not run"
     );
 }
 

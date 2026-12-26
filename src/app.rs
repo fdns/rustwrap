@@ -2,6 +2,7 @@ use crate::agent;
 use crate::cli::{self, Parsed, RunCommand, Task};
 use crate::error::Error;
 use crate::host;
+use crate::host::paths::compose_sandbox_path;
 use crate::launch;
 use crate::sandbox::{BackendRegistry, PreparedLaunch};
 use crate::session::{self, HostEnvironment, Session, SessionContext};
@@ -31,15 +32,24 @@ where
                 Error::refused(format!("cannot determine the current directory: {error}"))
             })?;
             let registry = BackendRegistry::builtin();
-            let prepared = prepare_run(&run, &host, &cwd, session::current_euid(), &registry)?;
-            launch::exec(prepared)
+            let prepared =
+                prepare_run_with_warnings(&run, &host, &cwd, session::current_euid(), &registry)?;
+            for warning in &prepared.warnings {
+                eprintln!("rustwrap: warning: {warning}");
+            }
+            launch::exec(prepared.launch)
         }
     }
 }
 
+struct PreparedRun {
+    launch: PreparedLaunch,
+    warnings: Vec<String>,
+}
+
 /// Select a backend, build the session, and prepare the launch without
-/// executing it. This is the orchestration seam used by both production and
-/// tests.
+/// executing it. This is the orchestration seam used by tests. The production
+/// path collects warnings and prints them before replacing the process.
 pub fn prepare_run(
     run: &RunCommand,
     host: &HostEnvironment,
@@ -47,16 +57,49 @@ pub fn prepare_run(
     euid: u32,
     registry: &BackendRegistry,
 ) -> Result<PreparedLaunch, Error> {
+    prepare_run_with_warnings(run, host, cwd, euid, registry).map(|prepared| prepared.launch)
+}
+
+fn prepare_run_with_warnings(
+    run: &RunCommand,
+    host: &HostEnvironment,
+    cwd: &Path,
+    euid: u32,
+    registry: &BackendRegistry,
+) -> Result<PreparedRun, Error> {
     let backend = registry
         .find(&run.sandbox)
         .ok_or_else(|| unknown_backend_error(&run.sandbox, registry))?;
-    match &run.task {
-        Task::Exec { command } => {
-            let session = Session::prepare(command.clone(), cwd, host, euid)?;
-            backend.prepare(&session)
-        }
-        Task::Dsh { args } => prepare_dsh(args, host, cwd, euid, backend),
-    }
+    let mut warnings = Vec::new();
+    let session = match &run.task {
+        Task::Exec { command } => prepare_exec(command, host, cwd, euid, &mut warnings)?,
+        Task::Dsh { args } => prepare_dsh(args, host, cwd, euid, &mut warnings)?,
+    };
+    let launch = backend.prepare(&session)?;
+    Ok(PreparedRun { launch, warnings })
+}
+
+fn prepare_exec(
+    command: &[OsString],
+    host: &HostEnvironment,
+    cwd: &Path,
+    euid: u32,
+    warnings: &mut Vec<String>,
+) -> Result<Session, Error> {
+    let context = SessionContext::prepare(cwd, host, euid)?;
+    let rust = host::rust::provision(host, &context);
+    let (mut environment, path_entries, mounts, rust_warnings) = rust.into_parts();
+    warnings.extend(rust_warnings);
+
+    let base_path = context
+        .environment()
+        .get("PATH")
+        .cloned()
+        .unwrap_or_default();
+    let path = compose_sandbox_path(&base_path, &path_entries)?;
+    environment.insert("PATH".to_owned(), path);
+
+    context.into_session(command.to_vec(), environment, mounts)
 }
 
 fn prepare_dsh(
@@ -64,23 +107,50 @@ fn prepare_dsh(
     host: &HostEnvironment,
     cwd: &Path,
     euid: u32,
-    backend: &dyn crate::sandbox::SandboxBackend,
-) -> Result<PreparedLaunch, Error> {
+    warnings: &mut Vec<String>,
+) -> Result<Session, Error> {
     let context = SessionContext::prepare(cwd, host, euid)?;
     let plan = agent::dsh::plan(args, &context, host);
     let (dsh_args, plan_environment, state_home) = plan.into_parts();
 
     let runtime = host::dsh::resolve_runtime(host, &context)?;
-    let (mut command, runtime_environment, mut mounts) = runtime.into_parts();
+    let (mut command, runtime_environment, mut mounts, dsh_path_entries) = runtime.into_parts();
     let state = host::state::prepare_dsh_state(host, &context, &state_home)?;
+    mounts.push(state.into_mount());
+
+    let rust = host::rust::provision(host, &context);
+    let (rust_environment, rust_path_entries, rust_mounts, rust_warnings) = rust.into_parts();
+    warnings.extend(rust_warnings);
+    for mount in rust_mounts {
+        if mounts
+            .iter()
+            .any(|existing| existing.target() == mount.target())
+        {
+            warnings.push(format!(
+                "skipping Rust mount at '{}' because that target is already used by the session",
+                mount.target().display()
+            ));
+        } else {
+            mounts.push(mount);
+        }
+    }
 
     command.extend(dsh_args);
     let mut environment = plan_environment;
     environment.extend(runtime_environment);
-    mounts.push(state.into_mount());
+    environment.extend(rust_environment);
 
-    let session = context.into_session(command, environment, mounts)?;
-    backend.prepare(&session)
+    let base_path = context
+        .environment()
+        .get("PATH")
+        .cloned()
+        .unwrap_or_default();
+    let mut path_additions = dsh_path_entries;
+    path_additions.extend(rust_path_entries);
+    let path = compose_sandbox_path(&base_path, &path_additions)?;
+    environment.insert("PATH".to_owned(), path);
+
+    context.into_session(command, environment, mounts)
 }
 
 fn unknown_backend_error(name: &str, registry: &BackendRegistry) -> Error {
@@ -244,5 +314,40 @@ mod tests {
             .expect_err("using HOME as the workspace should fail");
         assert!(error.to_string().contains("home directory"));
         assert!(sessions.borrow().is_empty());
+    }
+
+    #[test]
+    fn missing_rust_warning_is_reported_without_changing_the_exec_path() {
+        let directory = TestDir::new("app-rust-warning");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let sessions = Rc::new(RefCell::new(Vec::new()));
+        let registry = BackendRegistry::new(vec![Box::new(RecordingBackend {
+            name: "bwrap",
+            sessions: Rc::clone(&sessions),
+        })]);
+        let Parsed::Run(run) = parsed(&["rustwrap", "exec", "true"]) else {
+            panic!("expected a run invocation");
+        };
+
+        let prepared =
+            prepare_run_with_warnings(&run, &host_environment(&home), &workspace, 1000, &registry)
+                .expect("a missing Rust runtime must not stop the launch");
+
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Rust is unavailable")),
+            "missing Rust warning was not collected: {:?}",
+            prepared.warnings
+        );
+        let sessions = sessions.borrow();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].environment().get("PATH").unwrap(),
+            session::SANDBOX_PATH
+        );
+        assert!(!sessions[0].environment().contains_key("CARGO_HOME"));
     }
 }

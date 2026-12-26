@@ -54,6 +54,8 @@ pub fn host_environment(home: &Path) -> HostEnvironment {
         xdg_state_home: None,
         dsh_home: None,
         dsh_agents_home: None,
+        cargo_home: None,
+        rustup_home: None,
         dsh_env: BTreeMap::new(),
     }
 }

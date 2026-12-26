@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -130,6 +130,19 @@ fn require_bwrap(test_name: &str) -> bool {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn host_executable(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(name))
+        .find(|candidate| {
+            fs::metadata(candidate).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+        .and_then(|candidate| fs::canonicalize(candidate).ok())
 }
 
 fn wait_for_file(child: &mut Child, path: &Path) {
@@ -337,6 +350,88 @@ fn environment_is_rebuilt_from_an_allowlist() {
         ("USER".to_owned(), "rustwrap-test".to_owned()),
     ]);
     assert_eq!(variables, expected);
+}
+
+#[test]
+fn missing_rust_warns_without_failing_the_command() {
+    if !require_bwrap("missing_rust_warns_without_failing_the_command") {
+        return;
+    }
+    let environment = TestEnv::new("missing-rust-warning");
+    let only_bwrap = environment.root.join("only-bwrap");
+    fs::create_dir_all(&only_bwrap).unwrap();
+    symlink(
+        host_executable("bwrap").expect("the host test already requires bwrap"),
+        only_bwrap.join("bwrap"),
+    )
+    .unwrap();
+
+    let output = environment
+        .command(&["exec", "--", "sh", "-c", "printf ran"])
+        .env("PATH", &only_bwrap)
+        .output()
+        .expect("run rustwrap");
+    assert!(
+        output.status.success(),
+        "missing Rust must not fail the command: {}",
+        stderr(&output)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran");
+    let diagnostic = stderr(&output);
+    assert!(diagnostic.contains("warning"), "{diagnostic:?}");
+    assert!(diagnostic.contains("Rust is unavailable"), "{diagnostic:?}");
+}
+
+#[test]
+fn git_identity_files_are_exposed_read_only_without_credentials() {
+    if !require_bwrap("git_identity_files_are_exposed_read_only_without_credentials") {
+        return;
+    }
+    let environment = TestEnv::new("git-config");
+    fs::write(
+        environment.home.join(".gitconfig"),
+        "[user]\n\tname = Rustwrap Test\n",
+    )
+    .unwrap();
+    fs::create_dir_all(environment.home.join(".config/git")).unwrap();
+    fs::write(
+        environment.home.join(".config/git/config"),
+        "[user]\n\temail = rustwrap@example.invalid\n",
+    )
+    .unwrap();
+    fs::write(
+        environment.home.join(".git-credentials"),
+        "https://example.invalid\n",
+    )
+    .unwrap();
+    fs::create_dir_all(environment.home.join(".ssh")).unwrap();
+    fs::write(environment.home.join(".ssh/id_test"), "secret\n").unwrap();
+
+    let output = environment.run_ok(&[
+        "exec",
+        "--",
+        "sh",
+        "-c",
+        r#"
+        set -eu
+        test -r "$HOME/.gitconfig"
+        test -r "$HOME/.config/git/config"
+        if (printf probe >> "$HOME/.gitconfig") 2>/dev/null; then exit 91; fi
+        if (printf probe >> "$HOME/.config/git/config") 2>/dev/null; then exit 92; fi
+        test ! -e "$HOME/.git-credentials"
+        test ! -e "$HOME/.ssh/id_test"
+        printf ok
+        "#,
+    ]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok");
+    assert_eq!(
+        fs::read_to_string(environment.home.join(".gitconfig")).unwrap(),
+        "[user]\n\tname = Rustwrap Test\n"
+    );
+    assert_eq!(
+        fs::read_to_string(environment.home.join(".config/git/config")).unwrap(),
+        "[user]\n\temail = rustwrap@example.invalid\n"
+    );
 }
 
 #[test]

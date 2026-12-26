@@ -1,10 +1,9 @@
 use crate::error::Error;
+use crate::host::paths::{ExecutableLookup, find_executable_on_path, is_safe_mount_root};
 use crate::session::{BindMount, HostEnvironment, SessionContext};
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,6 +18,7 @@ pub struct DshRuntime {
     command_prefix: Vec<OsString>,
     environment: BTreeMap<String, OsString>,
     mounts: Vec<BindMount>,
+    path_entries: Vec<PathBuf>,
 }
 
 impl DshRuntime {
@@ -34,8 +34,24 @@ impl DshRuntime {
         &self.mounts
     }
 
-    pub fn into_parts(self) -> (Vec<OsString>, BTreeMap<String, OsString>, Vec<BindMount>) {
-        (self.command_prefix, self.environment, self.mounts)
+    pub fn path_entries(&self) -> &[PathBuf] {
+        &self.path_entries
+    }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<OsString>,
+        BTreeMap<String, OsString>,
+        Vec<BindMount>,
+        Vec<PathBuf>,
+    ) {
+        (
+            self.command_prefix,
+            self.environment,
+            self.mounts,
+            self.path_entries,
+        )
     }
 }
 
@@ -90,8 +106,6 @@ pub fn resolve_runtime(
     if dsh_bin_dir.is_dir() {
         path_entries.push(dsh_bin_dir);
     }
-    let base_path = context.environment().get("PATH").map(OsString::as_os_str);
-    environment.insert("PATH".to_owned(), prepend_path(base_path, &path_entries)?);
 
     if let Some(agents_home) = shared_agents_home(host, context)? {
         add_target_mount(&mut mounts, &agents_home, &agents_home);
@@ -102,6 +116,7 @@ pub fn resolve_runtime(
         command_prefix: vec![node.into_os_string(), dsh.into_os_string()],
         environment,
         mounts,
+        path_entries,
     })
 }
 
@@ -349,38 +364,16 @@ fn split_operator(token: &str) -> Option<(&str, &str)> {
 }
 
 fn find_host_executable(name: &str, path: &OsStr, workspace: &Path) -> Result<PathBuf, Error> {
-    let mut found_in_workspace = false;
-    for directory in env::split_paths(path) {
-        if directory.as_os_str().is_empty() || !directory.is_absolute() {
-            continue;
-        }
-        let candidate = directory.join(name);
-        let Ok(metadata) = fs::metadata(&candidate) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            continue;
-        }
-        let Ok(canonical) = fs::canonicalize(&candidate) else {
-            continue;
-        };
-        if canonical.starts_with(workspace) {
-            found_in_workspace = true;
-            continue;
-        }
-        return Ok(canonical);
-    }
-
-    if found_in_workspace {
-        Err(Error::backend(format!(
+    match find_executable_on_path(name, path, workspace) {
+        ExecutableLookup::Found(path) => Ok(path),
+        ExecutableLookup::OnlyInWorkspace => Err(Error::backend(format!(
             "found '{name}' only inside the workspace, which is not trusted to provide the \
              sandbox runtime; install it outside the workspace and put it on PATH"
-        )))
-    } else {
-        Err(Error::backend(format!(
+        ))),
+        ExecutableLookup::Missing => Err(Error::backend(format!(
             "cannot find '{name}' on PATH; install it and make it available before running \
              rustwrap dsh"
-        )))
+        ))),
     }
 }
 
@@ -433,14 +426,6 @@ fn choose_dsh_node_modules(
         })
 }
 
-fn is_safe_mount_root(candidate: &Path, home: &Path, workspace: &Path) -> bool {
-    candidate.is_absolute()
-        && candidate != Path::new("/")
-        && !home.starts_with(candidate)
-        && !workspace.starts_with(candidate)
-        && !candidate.starts_with(workspace)
-}
-
 fn covered_by_base(path: &Path) -> bool {
     ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
         .iter()
@@ -459,24 +444,6 @@ fn add_target_mount(mounts: &mut Vec<BindMount>, source: &Path, target: &Path) {
         return;
     }
     mounts.push(BindMount::read_only(source, target));
-}
-
-fn prepend_path(base: Option<&OsStr>, additions: &[PathBuf]) -> Result<OsString, Error> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for addition in additions {
-        if addition.is_absolute() && !entries.contains(addition) {
-            entries.push(addition.clone());
-        }
-    }
-    if let Some(base) = base {
-        for entry in env::split_paths(base) {
-            if (entry.as_os_str().is_empty() || entry.is_absolute()) && !entries.contains(&entry) {
-                entries.push(entry);
-            }
-        }
-    }
-    env::join_paths(entries)
-        .map_err(|error| Error::backend(format!("cannot construct the sandbox PATH: {error}")))
 }
 
 fn shared_agents_home(
@@ -515,6 +482,7 @@ fn shared_agents_home(
 mod tests {
     use super::*;
     use crate::test_support::{TestDir, host_environment};
+    use std::env;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -636,14 +604,13 @@ mod tests {
             assert_ne!(mount.target(), fixture.directory.path().join("dsh-install"));
         }
 
-        let path = runtime.environment().get("PATH").unwrap();
-        let entries: Vec<PathBuf> = env::split_paths(path).collect();
+        let entries = runtime.path_entries();
         assert_eq!(
             entries.first().unwrap(),
             &fs::canonicalize(fixture.node_root.join("bin")).unwrap()
         );
         assert!(entries.contains(&fs::canonicalize(fixture.node_modules.join(".bin")).unwrap()));
-        assert!(entries.contains(&PathBuf::from("/usr/bin")));
+        assert!(!runtime.environment().contains_key("PATH"));
         assert!(!runtime.environment().contains_key("DSH_AGENTS_HOME"));
     }
 
