@@ -1,0 +1,10 @@
+# cross 0.2.5's versioned images are based on Ubuntu 16.04 (glibc 2.23),
+# which is too old to run build scripts produced by current Rust toolchains.
+# Use the main-branch images (Ubuntu 24.04), pinned by digest, until a cross
+# release ships compatible images.
+
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl:main@sha256:3e281e02fc0f00f8e82f1d3451092299382acf482a4b242e677d96a781aefddb"
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl:main@sha256:fc381e513e8dfdf737bb51499c2c9ffcd02e327ceb37347e4bc36dc080e5a9db"
