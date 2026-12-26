@@ -328,3 +328,7 @@ The `doctor` suite uses a fixture Node/DSH tree and checks that diagnostics neit
 The development shell may itself be inside Bubblewrap, with host `/dev` and `/tmp` masked and the real host home read-only. Use temporary HOME, state, workspace, socket, Cargo, and fixture directories. Do not modify real host Cargo, Rustup, Git, DSH, or display state from tests. If the host Cargo home is read-only, point `CARGO_HOME` at a writable temporary cache to fetch/build dependencies rather than changing the host cache.
 
 Architecture, module boundaries, security invariants, and contributor requirements are documented in [AGENTS.md](AGENTS.md). Security-sensitive changes should keep those invariants current and add both acceptance and refusal tests for every new host resource or mount type.
+
+## License
+
+rustwrap is licensed under the [GNU General Public License v3.0](LICENSE).
