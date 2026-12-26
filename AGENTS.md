@@ -1,0 +1,120 @@
+# AGENTS.md
+
+Instructions for AI coding agents working in this repository. Read this before changing code. Keep it current when the architecture, security model, or workflow changes.
+
+## Project
+
+`rustwrap` is a Linux-only Rust CLI that runs an AI coding agent or an arbitrary command inside a Bubblewrap sandbox. The current directory is bind-mounted at its real path as the persistent workspace. The first-class agent integration is DeepSeek Harness (DSH).
+
+Current public commands are in `src/cli.rs`. Wrapper flags must precede the subcommand:
+
+```text
+rustwrap [--sandbox bwrap] [--graphics] dsh [PROFILE] [ARGS...]
+rustwrap [--sandbox bwrap] [--graphics] exec [--] COMMAND [ARGS...]
+```
+
+Bubblewrap is the only implemented backend. Keep the backend boundary ready for Docker and macOS Seatbelt, but do not implement those backends as part of unrelated work.
+
+## Build and test
+
+Run from the repository root before handing off any change:
+
+```text
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The project uses Rust 2024 edition. `Cargo.lock` is tracked. Keep changes synchronous and std-oriented unless there is a concrete need otherwise.
+
+A green `cargo test` can still contain skipped coverage: several suites self-skip when Bubblewrap, user namespaces, Node, DSH, Rust, or a toolchain component is missing. Run with `--nocapture` when skip behavior matters. A skipped test is not verification. Report skipped suites explicitly.
+
+New behavior needs focused unit tests. Integration coverage belongs in the matching file under `tests/`:
+
+- `e2e.rs`: core isolation, mounts, environment, signals.
+- `dsh_e2e.rs`: DSH runtime, state, Web startup, and fixture DSH behavior.
+- `rust_e2e.rs`: Cargo/Rustup access and read-only Rustup behavior.
+- `graphics_e2e.rs`: Wayland fixture exposure and no-flag behavior.
+
+Tests must be self-contained. Use temporary HOME, state, workspace, socket, and Cargo directories. Never use the real host DSH home or credentials in a test. Never modify real host Cargo, Rustup, Git, display, or DSH state. Do not require a GPU or a live display; mock/inventory tests cover hardware combinations.
+
+When tests assert exact environment variables or PATH entries, update them intentionally and explain why. Do not weaken an isolation assertion just to make output match.
+
+## Environment constraints for this workspace
+
+Agent development sessions may themselves run inside DSH's Bubblewrap sandbox. Nested Bubblewrap works, but host `/dev` and `/tmp` are masked and the real host home may be read-only. Use fixtures under temporary directories. Real GPU and X11 MIT-SHM validation must happen from an ordinary host shell.
+
+The host Cargo cache may be read-only or lack newly added crates. Fetch dependencies with a temporary writable `CARGO_HOME` when needed, keep its artifacts out of the repository, and report the exact verification setup. Do not modify the host's real Cargo home from inside the sandbox.
+
+Do not put real credentials, DSH launch URLs, X11 cookies, API keys, or other secrets in tests, fixtures, logs, or error messages.
+
+## Architecture
+
+The launch flow is:
+
+```text
+CLI -> app orchestration -> agent policy + host provisioning + state
+    -> validated Session -> selected sandbox backend
+```
+
+Module boundaries:
+
+- `cli.rs`: wrapper options, subcommands, help. Everything after `dsh` is a DSH argument; everything after `exec` is the command.
+- `app.rs`: selects the backend, calls agent/host/state provisioning, collects warnings, composes the session.
+- `agent/dsh.rs`: DSH-specific launch semantics. It must not discover host Node/DSH/Cargo paths or construct Bubblewrap flags.
+- `host/*`: host discovery and provisioning. Modules produce typed mounts, environment values, and warnings. They must not construct Bubblewrap flags.
+- `session.rs`: validated workspace/home, environment composition, mount kinds, IPC policy, path guards. Final sessions are built here.
+- `sandbox/mod.rs`: backend contract and registry.
+- `sandbox/bwrap.rs`: the only place that owns Bubblewrap arguments, mounts, namespaces, and cleanup flags.
+- `host/state.rs`: private per-workspace state and DSH seed-once behavior.
+- `launch.rs`: direct process replacement.
+
+If you add a host resource or mount, give it the narrowest appropriate type/constructor, validate it in `session.rs` and again in the backend, and test both acceptance and refusal. Do not add DSH-specific conditionals to the Bubblewrap backend.
+
+DSH's own command sandbox is deliberately disabled with `DSH_PERMISSION_MODE=danger-full-access`; the outer Bubblewrap sandbox is the host boundary. Do not re-enable DSH's inner sandbox or add wrapper approvals without addressing that its inner sandbox hides GPU/X11 and makes shared paths read-only.
+
+## Security invariants
+
+Treat these as the project's security contract:
+
+- No host filesystem is mounted wholesale. The synthetic root, synthetic HOME, private `/tmp`, private `/dev`, and private `/proc` are the default.
+- Host-backed writable paths are limited to the workspace, the intentionally shared Cargo home, the private DSH state, and explicitly enabled graphics access. Do not broaden that list casually.
+- The host DSH home and its sessions/history must never be available inside the sandbox. Reject a workspace that overlaps the host DSH home or the sandbox DSH target.
+- The host network namespace is shared because DSH needs its API and the Web UI. Do not describe this as network isolation. Network isolation is not implemented.
+- The host Cargo home is mounted read-write by explicit user choice, including its config and credentials. Preserve that behavior, but document the risk rather than silently changing it.
+- Root invocation is refused. Missing Bubblewrap or blocked user namespaces must fail closed; there is no unsandboxed fallback.
+- Environment is rebuilt from an allowlist and passed to Bubblewrap through its sanitized process environment, never as secret argv/`--setenv` values. Keep `PreparedLaunch` debug output redacted. Never print secrets or Xauthority contents.
+- Only X11 with `--graphics` shares the host IPC namespace, because MIT-SHM requires it. Wayland-only, GPU-only, and default sessions keep IPC private. `/dev/shm` stays sandbox-private.
+- Graphics access exposes only approved GPU device nodes, the selected display socket(s), the selected X11 auth file, and `/sys` only for GPU discovery. Never bind all of `/dev`, host `/dev/shm`, all of `/run/user`, D-Bus, PipeWire, portals, audio, or other runtime services.
+- Ordinary and socket mounts may not target `/usr`, `/etc`, `/proc`, `/dev`, `/sys`, or other managed roots. Device and sysfs mounts use explicit narrow kinds and target allowlists.
+- `--graphics` is opt-in and must fail before launch if no GPU or display resource can be exposed. Recognized-but-unavailable resources produce warnings, not silent omissions.
+
+## DSH state
+
+- Per-workspace state lives under `$XDG_STATE_HOME/rustwrap/workspaces/<key>/` with fallback under the host home. The key is SHA-256 hex of the canonical workspace path. Preserve the key derivation and exact lowercase 64-character output; existing state directories depend on it. A change needs migration, not a silent key change.
+- The private DSH home is the `dsh/` directory in that state. It is mounted read-write at the sandbox's `$HOME/.dsh`.
+- Seed once, without overwriting later changes. Seed only `.credentials.yaml`, `.env`, the home-level `cordis.patch.yml`, the Web profile's `cordis.patch.yml`, `AGENTS.md`, and `skills/`. Never copy sessions, storages, cache, logs, package manifests, node_modules, or other profiles.
+- The host DSH home is a seed source only and is never mounted.
+- Credentials copied into the private home are readable by the sandboxed DSH and its agent; DSH needs them. Protect the host original, not the copy.
+- Seeding is locked; whole-session concurrency against one workspace is not locked. Say so rather than claiming otherwise.
+- For SHA-256 use the `sha2` crate rather than a local implementation. In general, use established crates for cryptographic primitives. Keep known-answer tests and byte-for-byte compatibility when changing the implementation.
+
+## CLI and runtime behavior
+
+- Default DSH invocation uses the Web profile with `--port 0` and `--no-open` unless the user supplied them. A leading profile name is the profile; launcher flags, `plugin`, and other arguments pass through. `headless` uses environment credentials.
+- Display/GPU environment must not leak into default sessions. `--graphics` is a wrapper flag before the subcommand; a trailing `dsh --graphics` belongs to DSH.
+- Do not parse or auto-open DSH's launch URL. The host browser opens the printed URL.
+- Expose Rust by default when the host has it. Missing/incomplete Rust is a warning, not a launch blocker for DSH. The shared Cargo home is intentional; Rustup stays read-only.
+- Environment values for the sandbox come from typed session provisioning. Do not pass arbitrary host variables through, and do not add generic passthrough flags without a security review.
+
+## Dependencies and style
+
+- Add dependencies deliberately and commit the resulting lockfile. Prefer std and small, focused crates. Minimize transitive dependencies.
+- Keep user-facing errors actionable and free of secrets. Preserve existing exit-code conventions: usage failures are 2; other pre-launch failures are 1; child status is propagated by process replacement.
+- Use `Command` arguments, never shell strings. Preserve non-UTF-8 arguments as `OsString`.
+- Keep the code synchronous unless a real requirement forces async.
+- Do not add speculative commands, flags, or configuration files. Update help text and parser tests for every CLI change.
+
+## Git
+
+Make one focused commit per completed step or logical change. Do not mix unrelated work. The integrator commits completed work after review; delegated implementation agents leave commits to the integrator unless explicitly told to commit. Never rewrite shared history or discard someone else's changes. Do not commit build output or temporary fixtures.
