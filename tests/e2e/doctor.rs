@@ -4,7 +4,7 @@ use crate::utils::{
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 struct DoctorEnv {
@@ -16,8 +16,30 @@ struct DoctorEnv {
     node_log: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+enum DshFixture {
+    Missing,
+    Path,
+    NpxCache,
+}
+
 impl DoctorEnv {
     fn new(label: &str, with_dsh: bool) -> Option<Self> {
+        Self::build(
+            label,
+            if with_dsh {
+                DshFixture::Path
+            } else {
+                DshFixture::Missing
+            },
+        )
+    }
+
+    fn new_with_npx_cache(label: &str) -> Option<Self> {
+        Self::build(label, DshFixture::NpxCache)
+    }
+
+    fn build(label: &str, dsh: DshFixture) -> Option<Self> {
         let root = TestRoot::new(label);
         let home = root.dir("home");
         let workspace = root.dir("workspace");
@@ -26,9 +48,17 @@ impl DoctorEnv {
         symlink(&bwrap, bwrap_bin.join("bwrap")).expect("link host bwrap into test PATH");
 
         let mut path_entries = Vec::new();
-        if with_dsh {
+        if !matches!(dsh, DshFixture::Missing) {
             path_entries.push(install_fixture_node(&root));
-            path_entries.push(install_fixture_dsh(&root));
+        }
+        match dsh {
+            DshFixture::Missing => {}
+            DshFixture::Path => {
+                path_entries.push(install_fixture_dsh(&root.path().join("install")));
+            }
+            DshFixture::NpxCache => {
+                install_fixture_dsh(&home.join(".npm/_npx/fixture"));
+            }
         }
         path_entries.push(bwrap_bin);
 
@@ -77,21 +107,21 @@ fn install_fixture_node(root: &TestRoot) -> PathBuf {
     node_bin
 }
 
-fn install_fixture_dsh(root: &TestRoot) -> PathBuf {
+fn install_fixture_dsh(install_root: &Path) -> PathBuf {
     write_file(
-        root.path(),
-        "install/node_modules/@deepseek-ai/dsh/package.json",
+        install_root,
+        "node_modules/@deepseek-ai/dsh/package.json",
         "{\"name\":\"@deepseek-ai/dsh\",\"engines\":{\"node\":\">=26.13.1\"}}\n",
         0o644,
     );
-    let package = root.path().join("install/node_modules/@deepseek-ai/dsh");
+    let package = install_root.join("node_modules/@deepseek-ai/dsh");
     let lib = package.join("lib");
     fs::create_dir_all(&lib).expect("DSH lib dir");
     write_executable(
         &lib.join("bin.js"),
         "#!/bin/sh\n# The doctor test must never execute this entrypoint.\nexit 99\n",
     );
-    let dsh_bin = root.path().join("install/node_modules/.bin");
+    let dsh_bin = install_root.join("node_modules/.bin");
     fs::create_dir_all(&dsh_bin).expect("DSH bin dir");
     symlink("../@deepseek-ai/dsh/lib/bin.js", dsh_bin.join("dsh")).expect("link fixture dsh");
     dsh_bin
@@ -203,5 +233,48 @@ fn doctor_passes_with_fixture_dsh_without_launching_it_or_writing_state() {
         calls.lines().collect::<Vec<_>>(),
         ["--version"],
         "doctor may query Node's version but must not launch DSH"
+    );
+}
+
+#[test]
+fn doctor_uses_an_npx_cached_dsh_read_only() {
+    if !require_bwrap("doctor_uses_an_npx_cached_dsh_read_only") {
+        return;
+    }
+    let Some(environment) = DoctorEnv::new_with_npx_cache("doctor-npx-dsh") else {
+        eprintln!("skipping doctor_uses_an_npx_cached_dsh_read_only: no bwrap");
+        return;
+    };
+
+    let output = environment.run();
+    let report = stdout(&output);
+    let diagnostic = stderr(&output);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "doctor should pass with an npx-cached DSH\nstdout:\n{report}\nstderr:\n{diagnostic}"
+    );
+    assert!(
+        report.contains("[ok] DSH entrypoint:") && report.contains("(from npm npx cache)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Result: required checks passed."),
+        "{report}"
+    );
+    assert!(
+        !environment.state.exists(),
+        "doctor must not create or seed private DSH state"
+    );
+    assert!(
+        !environment.home.join(".dsh").exists(),
+        "doctor must not create a host DSH home"
+    );
+    let calls = fs::read_to_string(&environment.node_log).expect("fake node was invoked");
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        ["--version"],
+        "doctor must not execute the npx-cached DSH entrypoint"
     );
 }

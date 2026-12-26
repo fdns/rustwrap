@@ -4,13 +4,25 @@ use crate::session::{BindMount, HostEnvironment, SessionContext};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 const NODE: &str = "node";
 const DSH: &str = "dsh";
+const DSH_PACKAGE: &str = "@deepseek-ai/dsh";
 const DSH_AGENTS_HOME_DIR: &str = ".agents";
 const BIN_DIR: &str = ".bin";
+
+/// Where the host DSH installation was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DshRuntimeSource {
+    /// An executable resolved from the host PATH.
+    Path,
+    /// A completed npx installation in npm's cache.
+    NpxCache,
+}
 
 /// Host-resolved DSH runtime. All mounts are read-only; writable DSH state is
 /// added separately by the state service.
@@ -19,6 +31,7 @@ pub struct DshRuntime {
     environment: BTreeMap<String, OsString>,
     mounts: Vec<BindMount>,
     path_entries: Vec<PathBuf>,
+    source: DshRuntimeSource,
 }
 
 impl DshRuntime {
@@ -36,6 +49,10 @@ impl DshRuntime {
 
     pub fn path_entries(&self) -> &[PathBuf] {
         &self.path_entries
+    }
+
+    pub fn source(&self) -> DshRuntimeSource {
+        self.source
     }
 
     pub fn into_parts(
@@ -88,7 +105,25 @@ pub fn resolve_runtime(
     })?;
 
     let node = find_host_executable(NODE, path, context.workspace())?;
-    let dsh = find_host_executable(DSH, path, context.workspace())?;
+    let (dsh, source) = match find_executable_on_path(DSH, path, context.workspace()) {
+        ExecutableLookup::Found(dsh) => (dsh, DshRuntimeSource::Path),
+        ExecutableLookup::OnlyInWorkspace => {
+            return Err(Error::backend(format!(
+                "found '{DSH}' only inside the workspace, which is not trusted to provide the \
+                 sandbox runtime; install it outside the workspace and put it on PATH"
+            )));
+        }
+        ExecutableLookup::Missing => match find_npx_cached_dsh(host, context) {
+            Some(dsh) => (dsh, DshRuntimeSource::NpxCache),
+            None => {
+                return Err(Error::backend(format!(
+                    "cannot find '{DSH}' on PATH or in the npm npx cache; install DSH with \
+                     'npm install -g {DSH_PACKAGE}', or run 'npx {DSH_PACKAGE} web' once so rw \
+                     can use the cached install; rw never runs npx itself"
+                )));
+            }
+        },
+    };
     validate_node_compatibility(&node, &dsh)?;
     let node_bin_dir = node.parent().ok_or_else(|| {
         Error::backend(format!(
@@ -121,7 +156,67 @@ pub fn resolve_runtime(
         environment,
         mounts,
         path_entries,
+        source,
     })
+}
+
+/// Find a completed npx installation of DSH without invoking npx or npm.
+///
+/// Only the cached package's `node_modules/.bin/dsh` is considered, and its
+/// resolved entrypoint must stay inside the matching `@deepseek-ai/dsh`
+/// package. When several npx cache entries contain DSH, the most recently
+/// modified package manifest wins.
+fn find_npx_cached_dsh(host: &HostEnvironment, context: &SessionContext) -> Option<PathBuf> {
+    let cache = match host.npm_cache.as_deref() {
+        Some(value) if Path::new(value).is_absolute() => PathBuf::from(value),
+        _ => context.home().join(".npm"),
+    };
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(cache.join("_npx")).ok()?.flatten() {
+        if let Some(candidate) = npx_cached_dsh(&entry.path(), context.workspace()) {
+            candidates.push(candidate);
+        }
+    }
+    candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    candidates.pop().map(|(_, dsh)| dsh)
+}
+
+fn npx_cached_dsh(install: &Path, workspace: &Path) -> Option<(SystemTime, PathBuf)> {
+    if !install.is_dir() {
+        return None;
+    }
+    let node_modules = fs::canonicalize(install.join("node_modules")).ok()?;
+    let package = fs::canonicalize(node_modules.join(DSH_PACKAGE)).ok()?;
+    if node_modules.starts_with(workspace) || package.starts_with(workspace) {
+        return None;
+    }
+    let package_json = package.join("package.json");
+    let contents = fs::read_to_string(&package_json).ok()?;
+    if extract_json_string_field(&contents, "name").as_deref() != Some(DSH_PACKAGE) {
+        return None;
+    }
+    let candidate = node_modules.join(BIN_DIR).join(DSH);
+    let metadata = fs::metadata(&candidate).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let resolved = fs::canonicalize(&candidate).ok()?;
+    if !resolved.starts_with(&package) {
+        return None;
+    }
+    let modified = fs::metadata(&package_json).ok()?.modified().ok()?;
+    Some((modified, resolved))
+}
+
+fn extract_json_string_field(contents: &str, field: &str) -> Option<String> {
+    let key = format!("\"{field}\"");
+    let key_start = contents.find(&key)?;
+    let after_key = &contents[key_start + key.len()..];
+    let colon = after_key.find(':')?;
+    let value = after_key[colon + 1..].trim_start();
+    let value = value.strip_prefix('"')?;
+    let end = value.find('"')?;
+    Some(value[..end].to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -562,6 +657,28 @@ mod tests {
             )
             .unwrap();
         }
+
+        fn install_npx_cache(&self, cache: &Path, key: &str) -> PathBuf {
+            let node_modules = cache.join("_npx").join(key).join("node_modules");
+            let package = node_modules.join("@deepseek-ai/dsh");
+            fs::create_dir_all(package.join("lib")).unwrap();
+            fs::create_dir_all(node_modules.join(".bin")).unwrap();
+            write_executable(
+                &package.join("lib/bin.js"),
+                "#!/bin/sh\n# npx fixture must not execute during discovery\nexit 0\n",
+            );
+            symlink(
+                "../@deepseek-ai/dsh/lib/bin.js",
+                node_modules.join(".bin/dsh"),
+            )
+            .unwrap();
+            fs::write(
+                package.join("package.json"),
+                "{\n  \"name\": \"@deepseek-ai/dsh\",\n  \"engines\": {\n    \"node\": \"^24.22.3 || >=26.13.1\"\n  }\n}\n",
+            )
+            .unwrap();
+            node_modules.join(".bin/dsh")
+        }
     }
 
     fn write_executable(path: &Path, contents: &str) {
@@ -588,6 +705,7 @@ mod tests {
             runtime.command_prefix(),
             &[node.into_os_string(), dsh.into_os_string()]
         );
+        assert_eq!(runtime.source(), DshRuntimeSource::Path);
 
         let node_root = fs::canonicalize(&fixture.node_root).unwrap();
         let node_modules = fs::canonicalize(&fixture.node_modules).unwrap();
@@ -617,6 +735,126 @@ mod tests {
         assert!(entries.contains(&fs::canonicalize(fixture.node_modules.join(".bin")).unwrap()));
         assert!(!runtime.environment().contains_key("PATH"));
         assert!(!runtime.environment().contains_key("DSH_AGENTS_HOME"));
+    }
+
+    #[test]
+    fn falls_back_to_an_npx_cached_dsh_without_mounting_the_cache_root() {
+        let fixture = Fixture::new("host-dsh-npx-cache");
+        let npx_bin = fixture.install_npx_cache(&fixture.home.join(".npm"), "fixture");
+        let mut host = fixture.host.clone();
+        host.path = Some(fixture.node_root.join("bin").into_os_string());
+        let context = SessionContext::prepare(&fixture.workspace, &host, 1000).unwrap();
+        let runtime = resolve_runtime(&host, &context).unwrap();
+
+        let expected = fs::canonicalize(&npx_bin).unwrap();
+        assert_eq!(runtime.source(), DshRuntimeSource::NpxCache);
+        assert_eq!(
+            runtime.command_prefix().get(1).map(PathBuf::from),
+            Some(expected.clone())
+        );
+
+        let node_modules =
+            fs::canonicalize(fixture.home.join(".npm/_npx/fixture/node_modules")).unwrap();
+        let npx_cache = fs::canonicalize(fixture.home.join(".npm")).unwrap();
+        assert!(
+            runtime
+                .mounts()
+                .iter()
+                .any(|mount| mount.target() == node_modules)
+        );
+        for mount in runtime.mounts() {
+            assert_eq!(mount.access(), crate::session::MountAccess::ReadOnly);
+            assert_ne!(mount.target(), fixture.home.as_path());
+            assert_ne!(mount.target(), npx_cache.as_path());
+        }
+        assert!(
+            runtime
+                .path_entries()
+                .contains(&fs::canonicalize(node_modules.join(".bin")).unwrap())
+        );
+    }
+
+    #[test]
+    fn prefers_a_path_dsh_over_an_npx_cache_entry() {
+        let fixture = Fixture::new("host-dsh-path-wins");
+        fixture.install_npx_cache(&fixture.home.join(".npm"), "fixture");
+        let runtime = resolve_runtime(&fixture.host, &fixture.context()).unwrap();
+
+        assert_eq!(runtime.source(), DshRuntimeSource::Path);
+        assert_eq!(
+            runtime.command_prefix().get(1).map(PathBuf::from),
+            Some(fs::canonicalize(&fixture.dsh).unwrap())
+        );
+    }
+
+    #[test]
+    fn uses_the_configured_npm_cache_and_picks_the_most_recent_dsh_entry() {
+        use std::fs::FileTimes;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let fixture = Fixture::new("host-dsh-npm-cache");
+        let cache = fixture.directory.path().join("custom-npm-cache");
+        let older = fixture.install_npx_cache(&cache, "older");
+        let newer = fixture.install_npx_cache(&cache, "newer");
+        for (bin, seconds) in [(&older, 1_000), (&newer, 2_000)] {
+            let package_json = bin
+                .parent()
+                .and_then(Path::parent)
+                .unwrap()
+                .join("@deepseek-ai/dsh/package.json");
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(package_json)
+                .unwrap();
+            file.set_times(
+                FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)),
+            )
+            .unwrap();
+        }
+
+        let mut host = fixture.host.clone();
+        host.path = Some(fixture.node_root.join("bin").into_os_string());
+        host.npm_cache = Some(cache.into_os_string());
+        let context = SessionContext::prepare(&fixture.workspace, &host, 1000).unwrap();
+        let runtime = resolve_runtime(&host, &context).unwrap();
+
+        assert_eq!(runtime.source(), DshRuntimeSource::NpxCache);
+        assert_eq!(
+            runtime.command_prefix().get(1).map(PathBuf::from),
+            Some(fs::canonicalize(newer).unwrap())
+        );
+    }
+
+    #[test]
+    fn ignores_an_npx_cache_entry_not_installed_as_dsh() {
+        let fixture = Fixture::new("host-dsh-npx-wrong-package");
+        let node_modules = fixture.home.join(".npm/_npx/wrong/node_modules");
+        let package = node_modules.join("@deepseek-ai/dsh");
+        fs::create_dir_all(package.join("lib")).unwrap();
+        fs::create_dir_all(node_modules.join(".bin")).unwrap();
+        write_executable(
+            &package.join("lib/bin.js"),
+            "#!/bin/sh\n# wrong package fixture\nexit 0\n",
+        );
+        symlink(
+            "../@deepseek-ai/dsh/lib/bin.js",
+            node_modules.join(".bin/dsh"),
+        )
+        .unwrap();
+        fs::write(
+            package.join("package.json"),
+            "{\"name\":\"some-other-package\",\"engines\":{\"node\":\">=26.13.1\"}}\n",
+        )
+        .unwrap();
+
+        let mut host = fixture.host.clone();
+        host.path = Some(fixture.node_root.join("bin").into_os_string());
+        let context = SessionContext::prepare(&fixture.workspace, &host, 1000).unwrap();
+        let error = resolve_runtime(&host, &context)
+            .err()
+            .expect("a non-DSH npx cache entry must not be used");
+        assert!(error.to_string().contains("cannot find 'dsh'"), "{error}");
+        assert!(error.to_string().contains("npx cache"), "{error}");
     }
 
     #[test]

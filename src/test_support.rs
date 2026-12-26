@@ -54,6 +54,7 @@ pub fn host_environment(home: &Path) -> HostEnvironment {
         xdg_state_home: None,
         dsh_home: None,
         dsh_agents_home: None,
+        npm_cache: None,
         cargo_home: None,
         rustup_home: None,
         display: None,

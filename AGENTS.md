@@ -71,7 +71,7 @@ Module boundaries:
 - `app.rs`: selects the backend, calls agent/host/state provisioning, collects warnings, composes the session. It also dispatches the read-only doctor report and its exit status.
 - `doctor.rs`: read-only readiness report. Calls the backend probe and host/agent inspection; must not prepare state, seed, lock, launch, open a browser, or write.
 - `agent/dsh.rs`: DSH-specific launch semantics. It must not discover host Node/DSH/Cargo paths or construct Bubblewrap flags.
-- `host/*`: host discovery and provisioning. Modules produce typed mounts, environment values, and warnings. They must not construct Bubblewrap flags.
+- `host/*`: host discovery and provisioning. Modules produce typed mounts, environment values, and warnings. They must not construct Bubblewrap flags. DSH discovery prefers `dsh` on the host PATH and may fall back read-only to a completed npx installation in the npm cache; it must never execute npx/npm, install packages, or trust workspace `node_modules`.
 - `session.rs`: validated workspace/home, environment composition, mount kinds, IPC policy, path guards. Final sessions are built here.
 - `sandbox/mod.rs`: backend contract, including the fail-closed read-only `probe`, and registry.
 - `sandbox/bwrap.rs`: the only place that owns Bubblewrap arguments, mounts, namespaces, and cleanup flags. Its probe reuses the launch namespace flags and executes only a trusted host no-op.
@@ -119,6 +119,7 @@ Treat these as the project's security contract:
 - Expose Rust by default when the host has it. Missing/incomplete Rust is a warning, not a launch blocker for DSH. The shared Cargo home is intentional; Rustup stays read-only.
 - `rw doctor` is read-only: it probes the selected backend, workspace, DSH/Node compatibility, optional Rust and graphics, and DSH private state without launching DSH, opening a browser, seeding or locking state, or writing rustwrap files; it does not build or fetch. Required checks determine exit 0/1; optional gaps and uninitialized state do not fail; usage errors remain 2. `--graphics` is invalid with doctor, and there is no JSON mode.
 - Environment values for the sandbox come from typed session provisioning. Do not pass arbitrary host variables through, and do not add generic passthrough flags without a security review.
+- DSH discovery prefers `dsh` on the host `PATH`; when absent, it may use a completed `@deepseek-ai/dsh` npx installation from npm's cache (`NPM_CONFIG_CACHE`/`npm_config_cache`, default `~/.npm`). Validate the package identity and keep `.bin/dsh` inside its package. Mount only that installation's `node_modules`, never the npx cache root or npm cache wholesale. PATH remains the deterministic choice when caches overlap.
 
 ## Dependencies and style
 

@@ -220,8 +220,12 @@ pub fn diagnose(
                 )));
             }
             if let Some(dsh) = prefix.get(1) {
+                let source = match runtime.source() {
+                    host::dsh::DshRuntimeSource::Path => "",
+                    host::dsh::DshRuntimeSource::NpxCache => " (from npm npx cache)",
+                };
                 dsh_lines.push(DiagnosticLine::ok(format!(
-                    "DSH entrypoint: {}",
+                    "DSH entrypoint: {}{source}",
                     Path::new(dsh).display()
                 )));
             }

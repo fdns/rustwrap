@@ -29,6 +29,8 @@ DSH:
     is used and --port 0 and --no-open are added unless supplied. A leading
     profile name and all other DSH arguments are passed through to DSH.
     The Web URL is printed by DSH and can be opened in the host browser.
+    DSH is resolved from PATH; when absent, an existing cached npx
+    installation may be used. rw never invokes npx or installs packages.
 
 GRAPHICS:
     Graphics access is off by default. --graphics exposes available GPU
@@ -245,6 +247,7 @@ mod tests {
         }
         assert!(HELP.contains("rw [--sandbox bwrap] doctor"));
         assert!(HELP.contains("Exits 0 when required checks pass"));
+        assert!(HELP.contains("rw never invokes npx or installs packages"));
     }
 
     #[test]

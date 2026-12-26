@@ -88,6 +88,9 @@ pub struct HostEnvironment {
     pub xdg_state_home: Option<OsString>,
     pub dsh_home: Option<OsString>,
     pub dsh_agents_home: Option<OsString>,
+    /// npm's cache directory. It is searched read-only for a previously
+    /// installed npx DSH package, never mounted wholesale.
+    pub npm_cache: Option<OsString>,
     pub cargo_home: Option<OsString>,
     pub rustup_home: Option<OsString>,
     pub display: Option<OsString>,
@@ -124,6 +127,8 @@ impl HostEnvironment {
             xdg_state_home: non_empty(get("XDG_STATE_HOME")),
             dsh_home: non_empty(get("DSH_HOME")),
             dsh_agents_home: non_empty(get("DSH_AGENTS_HOME")),
+            npm_cache: non_empty(get("NPM_CONFIG_CACHE"))
+                .or_else(|| non_empty(get("npm_config_cache"))),
             cargo_home: non_empty(get("CARGO_HOME")),
             rustup_home: non_empty(get("RUSTUP_HOME")),
             display: non_empty(get("DISPLAY")),
@@ -1032,6 +1037,7 @@ mod tests {
             ("XDG_STATE_HOME", "/home/test/.state"),
             ("DSH_HOME", "/home/test/.dsh"),
             ("DSH_AGENTS_HOME", "/home/test/.agents"),
+            ("NPM_CONFIG_CACHE", "/home/test/.npm"),
             ("CARGO_HOME", "/home/test/.cargo"),
             ("RUSTUP_HOME", "/home/test/.rustup"),
             ("DISPLAY", ":99"),
@@ -1064,6 +1070,10 @@ mod tests {
         assert_eq!(
             host.dsh_agents_home.as_deref(),
             Some(OsStr::new("/home/test/.agents"))
+        );
+        assert_eq!(
+            host.npm_cache.as_deref(),
+            Some(OsStr::new("/home/test/.npm"))
         );
         assert_eq!(
             host.cargo_home.as_deref(),
@@ -1105,6 +1115,7 @@ mod tests {
         assert!(!host.dsh_env.contains_key("DSH_PERMISSION_MODE"));
         assert!(!host.dsh_env.contains_key("CARGO_HOME"));
         assert!(!host.dsh_env.contains_key("RUSTUP_HOME"));
+        assert!(!host.dsh_env.contains_key("NPM_CONFIG_CACHE"));
         assert!(!host.dsh_env.contains_key("UNRELATED_TOKEN"));
         assert!(!host.dsh_env.contains_key("AWS_SECRET_ACCESS_KEY"));
     }

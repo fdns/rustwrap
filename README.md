@@ -9,7 +9,7 @@ rustwrap is Linux-only. Bubblewrap is the only implemented sandbox backend; Dock
 ## Requirements
 
 - Linux with unprivileged user namespaces enabled. A working `bwrap` (Bubblewrap) must be on the host `PATH`.
-- For `rw dsh`: DeepSeek Harness installed on the host. rustwrap resolves `dsh` and `node` from the host `PATH`, checks that Node satisfies DSH's declared `engines.node` range, and launches DSH through its own installation. The tested DSH releases have no terminal UI; the interactive profile is Web.
+- For `rw dsh`: DeepSeek Harness installed on the host, with `node` on the host `PATH`. rustwrap resolves `dsh` from the host `PATH`; if it is absent there, it can use a completed npx installation of `@deepseek-ai/dsh` already in the npm cache. It never invokes `npx` or installs packages itself. Node is checked against DSH's declared `engines.node` range before launch. The tested DSH releases have no terminal UI; the interactive profile is Web.
 - Optional: a Rust toolchain on the host. rustwrap exposes it automatically when found; DSH does not require it.
 - Optional: a local GPU and X11 or Wayland display for `--graphics`.
 - To build: Rust 1.89 or newer (the project uses edition 2024 and the standard library's file locking API).
@@ -51,6 +51,8 @@ rw dsh
 ```
 
 With no arguments, DSH starts its Web profile inside the sandbox. DSH prints a launch URL containing a token; open that URL in a browser on the host. The browser and the sandbox share the host network namespace, so no port forwarding is needed when they are on the same machine. The URL is specific to that DSH process and is sensitive; do not share it.
+
+If you normally launch DSH with `npx @deepseek-ai/dsh web`, run that command once so npm caches the package. After that, `rw dsh` can use the cached installation when no `dsh` is on `PATH`; a `dsh` found on `PATH` still takes precedence.
 
 One-shot sessions use the `headless` profile:
 
@@ -111,7 +113,7 @@ The report covers:
 
 - **Sandbox backend** — resolves the selected backend's executable with the same path rules as a launch and runs a minimal no-op probe. A missing executable or blocked user namespace fails the check.
 - **Workspace** — validates the current directory and shows the canonical workspace. The filesystem root, the home directory, its ancestors, and protected system trees are refused.
-- **DSH** — resolves the host `node` and `dsh`, shows their paths, and reports whether Node is accepted for the installed DSH, checking declared `engines.node` constraints when supported. Missing or incompatible Node/DSH fails the check.
+- **DSH** — resolves the host `node` and `dsh`, including a completed npx installation in the npm cache (reported as `from npm npx cache`), shows their paths, and reports whether Node is accepted for the installed DSH, checking declared `engines.node` constraints when supported. Missing or incompatible Node/DSH fails the check.
 - **DSH private state** — shows the workspace state location (or where the first run would create it), whether it is initialized, whether the seed marker is current, the private DSH home, and the host DSH home used as the seed source. An uninitialized state is informational; an overlap with either DSH home, or unreadable state metadata, is a failure.
 - **Rust (optional)** — reports whether a host Rust runtime is available and the Cargo and Rustup home paths that would be shared. Missing or incomplete Rust is a warning.
 - **Graphics (optional)** — reports detected GPU device nodes and X11/Wayland candidates, including socket and Xauthority paths. Missing graphics is a warning. The section is always printed and does not require `--graphics`.
@@ -140,7 +142,7 @@ rw --graphics exec -- glxinfo -B
 
 ## DeepSeek Harness
 
-`rw dsh` runs DSH inside the sandbox using the host's Node and DSH installation, both mounted read-only at their real paths. DSH's Node version is checked before launch.
+`rw dsh` runs DSH inside the sandbox using the host's Node and DSH installation, both mounted read-only at their real paths. A `dsh` executable on `PATH` is preferred. When none is found, rustwrap looks for a completed npx installation of `@deepseek-ai/dsh` in the npm cache: the cache is `$NPM_CONFIG_CACHE` or `$npm_config_cache` when set, otherwise `~/.npm`, and each `_npx/*/node_modules` is checked for a matching package and an executable `.bin/dsh`. It does not run `npx`, contact the network, or install anything. If several cached installs exist, the most recently updated package manifest is used. DSH's Node version is checked before launch.
 
 With no DSH arguments, rustwrap selects the `web` profile and supplies `--port 0 --no-open` unless you supplied those options. Port 0 lets DSH choose a free loopback port, avoiding a collision with a host DSH that already uses 3080. You can pass a profile explicitly (`web`, `headless`, `acp`, `sdk`, and so on) or pass launcher arguments. Web defaults are only added when the Web profile is recognized.
 
@@ -251,7 +253,7 @@ Host-backed access is deliberately small:
 | Cargo home | Read-write (see the warning above) |
 | Private DSH home (`dsh/`) | Read-write, mounted as the sandbox's DSH home |
 | Host `/usr`, libraries, and a curated `/etc` | Read-only |
-| Node and DSH installation | Read-only, when running DSH |
+| Node and DSH installation | Read-only, when running DSH; for an npx cache, only the installation's `node_modules` is exposed |
 | Rustup and toolchains | Read-only |
 | Git identity config | Read-only |
 | Shared DSH agents home | Read-only, if present |
@@ -291,7 +293,7 @@ If you need to contain actively hostile code against kernel, network, or credent
 - **Unsure which prerequisite is missing** — run `rw doctor` from the project directory. It separates required backend, workspace, DSH/Node, and DSH-state checks from optional Rust and graphics checks, reports the failing area, and never starts a session.
 - **`bubblewrap executable 'bwrap' was not found on PATH`** — install Bubblewrap and make it available on the host `PATH`.
 - **Bubblewrap fails with a namespace error** — unprivileged user namespaces are disabled or blocked by host policy. Check with `bwrap --ro-bind / / -- /bin/true`. rustwrap will not fall back to running unsandboxed.
-- **`dsh` or `node` cannot be found** — install DSH and Node for the same user so they resolve from the host `PATH`. rustwrap does not use `npx` to install them.
+- **`dsh` or `node` cannot be found** — install DSH and Node for the same user. Install DSH so `dsh` resolves from the host `PATH`, or run `npx @deepseek-ai/dsh web` once so rustwrap can use the cached installation. rustwrap never runs `npx` to install or launch DSH itself.
 - **Node compatibility error** — use a Node version that satisfies the installed DSH's `engines.node` requirement.
 - **DSH Web starts but the browser cannot connect** — open the exact URL printed for that process. It must be reachable on the host's loopback interface; rustwrap does not create a tunnel for remote machines. A user-supplied `--port` must be free.
 - **DSH starts signed out or with an old profile** — the private DSH home is seeded once. Sign in inside the sandbox's Web UI or reset that workspace's private state as described under [Private DSH state](#private-dsh-state). A reset discards sandbox-side changes but re-seeds the host's copied profile patches and credentials, so a host patch or plugin conflict needs the host patch fixed or removed, not just a reset.

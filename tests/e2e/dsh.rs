@@ -159,11 +159,25 @@ fn host_rust() -> Option<HostRust> {
 }
 
 fn install_fixture_dsh(environment: &TestEnv, api_canary: &str, probe_rust: bool) -> PathBuf {
-    let install = environment.root.path().join("fixture-dsh");
-    let node_modules = install.join("node_modules");
+    let node_modules = environment.root.path().join("fixture-dsh/node_modules");
+    install_fixture_dsh_at(environment, &node_modules, api_canary, probe_rust)
+}
+
+fn install_fixture_dsh_at(
+    environment: &TestEnv,
+    node_modules: &Path,
+    api_canary: &str,
+    probe_rust: bool,
+) -> PathBuf {
     let package = node_modules.join("@deepseek-ai/dsh");
     fs::create_dir_all(package.join("lib")).expect("create fixture package");
     fs::create_dir_all(node_modules.join(".bin")).expect("create fixture bin");
+    write_file(
+        &package,
+        "package.json",
+        "{\"name\":\"@deepseek-ai/dsh\"}\n",
+        0o644,
+    );
 
     let script = r#"
 const fs = require('fs');
@@ -505,6 +519,67 @@ fn fixture_dsh_sees_private_state_and_only_forwarded_environment() {
         environment
             .host_dsh
             .join("sessions/session-canary.jsonl")
+            .is_file()
+    );
+}
+
+#[test]
+fn fixture_dsh_runs_from_npx_cache_without_a_path_entry() {
+    if skip_if_unavailable(
+        "fixture_dsh_runs_from_npx_cache_without_a_path_entry",
+        false,
+    ) {
+        return;
+    }
+    let environment = TestEnv::new("fixture-dsh-npx");
+    environment.populate_host_fixture();
+    install_fixture_dsh_at(
+        &environment,
+        &environment.home.join(".npm/_npx/fixture/node_modules"),
+        "not-a-real-dsh-key",
+        false,
+    );
+
+    let runtime_bin = environment.root.path().join("runtime-only-bin");
+    fs::create_dir_all(&runtime_bin).expect("create restricted runtime bin");
+    for (name, source) in [
+        (
+            "bwrap",
+            host_executable("bwrap").expect("host bwrap for the test runtime"),
+        ),
+        (
+            "node",
+            host_executable("node").expect("host Node for the test runtime"),
+        ),
+    ] {
+        symlink(source, runtime_bin.join(name)).expect("link a test runtime tool");
+    }
+
+    let output = environment
+        .command(&["dsh"])
+        .env("PATH", &runtime_bin)
+        .output()
+        .expect("run fixture DSH from the npx cache");
+    assert!(
+        output.status.success(),
+        "fixture DSH from the npx cache failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (fields, arguments) = read_report(&environment.workspace.join("report.txt"));
+    assert_eq!(arguments, ["--profile", "web", "--port", "0", "--no-open"]);
+    assert_eq!(
+        fields.get("dsh_home").map(String::as_str),
+        Some(environment.sandbox_dsh_home().to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        fields.get("dsh_home_writable").map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        environment
+            .private_dsh_home()
+            .join("fixture-dsh-ran")
             .is_file()
     );
 }
