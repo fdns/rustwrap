@@ -4,9 +4,10 @@ use std::ffi::OsString;
 pub const DEFAULT_SANDBOX: &str = "bwrap";
 
 pub const HELP: &str = "\
-rustwrap - run a command in a sandbox
+rustwrap - run an AI agent or command in a sandbox
 
 USAGE:
+    rustwrap [--sandbox bwrap] dsh [PROFILE] [ARGS...]
     rustwrap [--sandbox bwrap] exec [--] COMMAND [ARGS...]
 
 OPTIONS:
@@ -14,10 +15,18 @@ OPTIONS:
     -h, --help         Print this help
     -V, --version      Print the version
 
-The current directory is the sandbox workspace and must be a project directory,
-not a system directory or the home directory itself. Wrapper options must
-precede the subcommand; arguments after 'exec' are passed to the command
-unchanged.
+DSH:
+    Run DeepSeek Harness inside the sandbox. With no arguments the Web profile
+    is used and --port 0 and --no-open are added unless supplied. A leading
+    profile name and all other DSH arguments are passed through to DSH.
+    The Web URL is printed by DSH and can be opened in the host browser.
+
+WORKSPACE:
+    The current directory is the sandbox workspace and must be a project
+    directory, not a system directory or the home directory itself.
+
+Wrapper options must precede the subcommand. Arguments after 'exec' are
+passed to the command unchanged; arguments after 'dsh' are DSH arguments.
 ";
 
 /// A validated command-line invocation.
@@ -32,7 +41,14 @@ pub enum Parsed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunCommand {
     pub sandbox: String,
-    pub command: Vec<OsString>,
+    pub task: Task,
+}
+
+/// The operation to run inside the selected sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Task {
+    Exec { command: Vec<OsString> },
+    Dsh { args: Vec<OsString> },
 }
 
 /// Parse the process arguments, including the program name at position zero.
@@ -67,7 +83,16 @@ where
             }
             return Ok(Parsed::Run(RunCommand {
                 sandbox: sandbox.unwrap_or_else(|| DEFAULT_SANDBOX.to_owned()),
-                command,
+                task: Task::Exec { command },
+            }));
+        }
+
+        if argument == "dsh" {
+            return Ok(Parsed::Run(RunCommand {
+                sandbox: sandbox.unwrap_or_else(|| DEFAULT_SANDBOX.to_owned()),
+                task: Task::Dsh {
+                    args: args[index + 1..].to_vec(),
+                },
             }));
         }
 
@@ -120,7 +145,8 @@ where
     }
 
     Err(Error::usage(
-        "missing command; expected 'rustwrap [--sandbox bwrap] exec [--] COMMAND [ARGS...]'",
+        "missing command; expected 'rustwrap [--sandbox bwrap] dsh [ARGS...]' or 'rustwrap \
+         [--sandbox bwrap] exec [--] COMMAND [ARGS...]'",
     ))
 }
 
@@ -144,8 +170,10 @@ mod tests {
         let command = run(&["rustwrap", "exec", "printf", "%s", "hello"]);
         assert_eq!(command.sandbox, "bwrap");
         assert_eq!(
-            command.command,
-            ["printf", "%s", "hello"].map(OsString::from)
+            command.task,
+            Task::Exec {
+                command: ["printf", "%s", "hello"].map(OsString::from).to_vec(),
+            }
         );
     }
 
@@ -162,11 +190,21 @@ mod tests {
             "true",
         ]);
         assert_eq!(command.sandbox, "bwrap");
-        assert_eq!(command.command, ["sh", "-c", "true"].map(OsString::from));
+        assert_eq!(
+            command.task,
+            Task::Exec {
+                command: ["sh", "-c", "true"].map(OsString::from).to_vec(),
+            }
+        );
 
         let command = run(&["rustwrap", "--sandbox=bwrap", "exec", "true"]);
         assert_eq!(command.sandbox, "bwrap");
-        assert_eq!(command.command, ["true"].map(OsString::from));
+        assert_eq!(
+            command.task,
+            Task::Exec {
+                command: ["true"].map(OsString::from).to_vec(),
+            }
+        );
     }
 
     #[test]
@@ -179,15 +217,57 @@ mod tests {
             "--help",
         ]);
         assert_eq!(
-            command.command,
-            ["--sandbox", "not-a-wrapper-option", "--help"].map(OsString::from)
+            command.task,
+            Task::Exec {
+                command: ["--sandbox", "not-a-wrapper-option", "--help"]
+                    .map(OsString::from)
+                    .to_vec(),
+            }
         );
     }
 
     #[test]
     fn a_separator_can_only_be_consumed_once() {
         let command = run(&["rustwrap", "exec", "--", "--", "value"]);
-        assert_eq!(command.command, ["--", "value"].map(OsString::from));
+        assert_eq!(
+            command.task,
+            Task::Exec {
+                command: ["--", "value"].map(OsString::from).to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn dsh_defaults_to_no_arguments_and_passes_everything_else_through() {
+        let command = run(&["rustwrap", "dsh"]);
+        assert_eq!(
+            command.task,
+            Task::Dsh {
+                args: Vec::<OsString>::new()
+            }
+        );
+
+        let command = run(&[
+            "rustwrap",
+            "dsh",
+            "headless",
+            "run the tests",
+            "--help",
+            "--sandbox",
+            "ignored",
+        ]);
+        assert_eq!(
+            command.task,
+            Task::Dsh {
+                args: vec![
+                    "headless".into(),
+                    "run the tests".into(),
+                    "--help".into(),
+                    "--sandbox".into(),
+                    "ignored".into(),
+                ],
+            }
+        );
     }
 
     #[test]
@@ -197,6 +277,15 @@ mod tests {
         assert_eq!(
             parse_strs(&["rustwrap", "--version"]).unwrap(),
             Parsed::Version
+        );
+        assert_eq!(
+            parse_strs(&["rustwrap", "--sandbox", "bwrap", "dsh", "--version"]).unwrap(),
+            Parsed::Run(RunCommand {
+                sandbox: "bwrap".to_owned(),
+                task: Task::Dsh {
+                    args: vec!["--version".into()],
+                },
+            })
         );
     }
 

@@ -1,4 +1,5 @@
 use crate::session::HostEnvironment;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,5 +50,10 @@ pub fn host_environment(home: &Path) -> HostEnvironment {
         lc_all: None,
         lc_ctype: None,
         tz: None,
+        path: None,
+        xdg_state_home: None,
+        dsh_home: None,
+        dsh_agents_home: None,
+        dsh_env: BTreeMap::new(),
     }
 }

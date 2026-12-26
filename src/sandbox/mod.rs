@@ -1,5 +1,6 @@
 use crate::error::Error;
 use crate::session::Session;
+use std::fmt;
 use std::process::{Command, Stdio};
 
 mod bwrap;
@@ -7,9 +8,18 @@ mod bwrap;
 pub use bwrap::BubblewrapBackend;
 
 /// A backend's fully prepared launch, ready to replace the rustwrap process.
-#[derive(Debug)]
 pub struct PreparedLaunch {
     command: Command,
+}
+
+impl fmt::Debug for PreparedLaunch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Command's Debug output includes its environment. DSH launches carry
+        // API keys there, so never render the prepared command.
+        formatter
+            .debug_struct("PreparedLaunch")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedLaunch {

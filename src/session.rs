@@ -1,8 +1,8 @@
 use crate::error::Error;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The PATH exposed inside the sandbox. It is fixed rather than inherited from
 /// the host so that project-local or personal executable directories cannot
@@ -45,9 +45,26 @@ const CRITICAL_SYSTEM_DIRECTORIES: &[&str] = &[
     "/lib64",
 ];
 
+/// Host variables that are meaningful to DSH and may be forwarded into its
+/// sandbox. This is deliberately a short allowlist, not a prefix match.
+pub const FORWARDED_DSH_ENV: &[&str] = &[
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_SEARCH_BASE_URL",
+    "DEEPSEEK_SEARCH_API_KEY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 /// The subset of the host environment that is allowed to influence a sandbox
 /// session. Values not listed here are never copied into a session.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HostEnvironment {
     pub home: Option<OsString>,
     pub user: Option<OsString>,
@@ -58,52 +75,107 @@ pub struct HostEnvironment {
     pub lc_all: Option<OsString>,
     pub lc_ctype: Option<OsString>,
     pub tz: Option<OsString>,
+    /// The host PATH, used only by host provisioning to find runtimes.
+    pub path: Option<OsString>,
+    pub xdg_state_home: Option<OsString>,
+    pub dsh_home: Option<OsString>,
+    pub dsh_agents_home: Option<OsString>,
+    /// DSH-relevant environment variables that may be forwarded. These can
+    /// contain secrets, so this type intentionally does not implement Debug.
+    pub dsh_env: BTreeMap<String, OsString>,
 }
 
 impl HostEnvironment {
     /// Snapshot only the host variables that the session environment may use.
     pub fn from_process() -> Self {
+        Self::capture(|name| std::env::var_os(name))
+    }
+
+    fn capture(get: impl Fn(&str) -> Option<OsString>) -> Self {
+        let forwarded = FORWARDED_DSH_ENV
+            .iter()
+            .filter_map(|name| non_empty(get(name)).map(|value| ((*name).to_owned(), value)))
+            .collect();
         Self {
-            home: non_empty(std::env::var_os("HOME")),
-            user: non_empty(std::env::var_os("USER")),
-            logname: non_empty(std::env::var_os("LOGNAME")),
-            shell: non_empty(std::env::var_os("SHELL")),
-            term: non_empty(std::env::var_os("TERM")),
-            lang: non_empty(std::env::var_os("LANG")),
-            lc_all: non_empty(std::env::var_os("LC_ALL")),
-            lc_ctype: non_empty(std::env::var_os("LC_CTYPE")),
-            tz: non_empty(std::env::var_os("TZ")),
+            home: non_empty(get("HOME")),
+            user: non_empty(get("USER")),
+            logname: non_empty(get("LOGNAME")),
+            shell: non_empty(get("SHELL")),
+            term: non_empty(get("TERM")),
+            lang: non_empty(get("LANG")),
+            lc_all: non_empty(get("LC_ALL")),
+            lc_ctype: non_empty(get("LC_CTYPE")),
+            tz: non_empty(get("TZ")),
+            path: non_empty(get("PATH")),
+            xdg_state_home: non_empty(get("XDG_STATE_HOME")),
+            dsh_home: non_empty(get("DSH_HOME")),
+            dsh_agents_home: non_empty(get("DSH_AGENTS_HOME")),
+            dsh_env: forwarded,
         }
     }
 }
 
-/// A validated sandbox session. It deliberately contains no backend-specific
-/// information: backends receive these paths, environment values, and argv.
-#[derive(Debug, Clone)]
-pub struct Session {
+/// Access mode of a host path exposed inside the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// A host path that a resolved launch needs inside the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindMount {
+    source: PathBuf,
+    target: PathBuf,
+    access: MountAccess,
+}
+
+impl BindMount {
+    pub fn read_only(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            target: target.into(),
+            access: MountAccess::ReadOnly,
+        }
+    }
+
+    pub fn read_write(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            target: target.into(),
+            access: MountAccess::ReadWrite,
+        }
+    }
+
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub fn access(&self) -> MountAccess {
+        self.access
+    }
+}
+
+/// The validated host identity, workspace, and base sandbox environment.
+///
+/// Agent policy and host provisioning build on this context before the final
+/// [`Session`] is assembled. This keeps workspace validation and the base
+/// environment in one place while leaving runtime-specific paths out of the
+/// agent layer.
+#[derive(Clone)]
+pub struct SessionContext {
     workspace: PathBuf,
     home: PathBuf,
-    command: Vec<OsString>,
     environment: BTreeMap<String, OsString>,
 }
 
-impl Session {
-    /// Resolve the host identity and workspace and build the environment that
-    /// will be present inside the sandbox.
-    ///
-    /// `euid` is supplied so the root check can be unit tested without changing
-    /// the process identity.
-    pub fn prepare(
-        command: Vec<OsString>,
-        cwd: &Path,
-        host: &HostEnvironment,
-        euid: u32,
-    ) -> Result<Self, Error> {
+impl SessionContext {
+    pub fn prepare(cwd: &Path, host: &HostEnvironment, euid: u32) -> Result<Self, Error> {
         ensure_not_root(euid)?;
-
-        if command.is_empty() || command[0].is_empty() {
-            return Err(Error::usage("no command was given"));
-        }
 
         let passwd = lookup_passwd(euid);
         let home_value = non_empty(host.home.clone())
@@ -169,9 +241,80 @@ impl Session {
         Ok(Self {
             workspace,
             home,
-            command,
             environment,
         })
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn environment(&self) -> &BTreeMap<String, OsString> {
+        &self.environment
+    }
+
+    /// Build the final resolved launch. Environment additions override the
+    /// base environment; mounts are validated, canonicalized, and ordered so
+    /// narrower targets always follow their parents.
+    pub fn into_session(
+        self,
+        command: Vec<OsString>,
+        environment_additions: BTreeMap<String, OsString>,
+        mut mounts: Vec<BindMount>,
+    ) -> Result<Session, Error> {
+        if command.is_empty() || command[0].is_empty() {
+            return Err(Error::usage("no command was given"));
+        }
+        validate_mounts(&self.workspace, &self.home, &mut mounts)?;
+
+        let mut environment = self.environment;
+        for (name, value) in environment_additions {
+            if name.is_empty() || name.contains('=') {
+                return Err(Error::refused(format!(
+                    "invalid environment variable name '{name}'"
+                )));
+            }
+            environment.insert(name, value);
+        }
+
+        Ok(Session {
+            workspace: self.workspace,
+            home: self.home,
+            command,
+            environment,
+            mounts,
+        })
+    }
+}
+
+/// A validated sandbox session. It deliberately contains no backend-specific
+/// information: backends receive these paths, environment values, and argv.
+#[derive(Clone)]
+pub struct Session {
+    workspace: PathBuf,
+    home: PathBuf,
+    command: Vec<OsString>,
+    environment: BTreeMap<String, OsString>,
+    mounts: Vec<BindMount>,
+}
+
+impl Session {
+    /// Resolve the host identity and workspace and build the environment that
+    /// will be present inside the sandbox.
+    ///
+    /// `euid` is supplied so the root check can be unit tested without changing
+    /// the process identity.
+    pub fn prepare(
+        command: Vec<OsString>,
+        cwd: &Path,
+        host: &HostEnvironment,
+        euid: u32,
+    ) -> Result<Self, Error> {
+        SessionContext::prepare(cwd, host, euid)?.into_session(command, BTreeMap::new(), Vec::new())
     }
 
     pub fn workspace(&self) -> &Path {
@@ -188,6 +331,10 @@ impl Session {
 
     pub fn environment(&self) -> &BTreeMap<String, OsString> {
         &self.environment
+    }
+
+    pub fn mounts(&self) -> &[BindMount] {
+        &self.mounts
     }
 }
 
@@ -272,6 +419,98 @@ pub fn validate_workspace(workspace: &Path, home: &Path) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+/// Validate extra host file access before it reaches a backend.
+///
+/// This rejects targets that would replace the synthetic home (or a parent of
+/// it), overlap the workspace, duplicate another target, or expose special
+/// files. Sources are canonicalized. The Bubblewrap backend additionally
+/// rejects targets that collide with its managed base filesystems.
+fn validate_mounts(workspace: &Path, home: &Path, mounts: &mut [BindMount]) -> Result<(), Error> {
+    let mut targets = BTreeSet::new();
+    for mount in mounts.iter_mut() {
+        if !is_clean_absolute(&mount.source) {
+            return Err(Error::refused(format!(
+                "mount source '{}' must be an absolute path without parent components",
+                mount.source.display()
+            )));
+        }
+        if !is_clean_absolute(&mount.target) {
+            return Err(Error::refused(format!(
+                "mount target '{}' must be an absolute path without parent components",
+                mount.target.display()
+            )));
+        }
+        if mount.source == Path::new("/") {
+            return Err(Error::refused(
+                "refusing to mount the host filesystem root into the sandbox",
+            ));
+        }
+        let source = fs::canonicalize(&mount.source).map_err(|error| {
+            Error::refused(format!(
+                "mount source '{}' is not accessible: {error}",
+                mount.source.display()
+            ))
+        })?;
+        let metadata = fs::metadata(&source).map_err(|error| {
+            Error::refused(format!(
+                "cannot inspect mount source '{}': {error}",
+                source.display()
+            ))
+        })?;
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(Error::refused(format!(
+                "mount source '{}' must be a regular file or directory",
+                source.display()
+            )));
+        }
+
+        let target = &mount.target;
+        if target == Path::new("/") {
+            return Err(Error::refused(
+                "refusing to mount extra file access over the sandbox root",
+            ));
+        }
+        if home.starts_with(target) {
+            return Err(Error::refused(format!(
+                "refusing to mount '{}' because it would replace or contain the sandbox home '{}'",
+                target.display(),
+                home.display()
+            )));
+        }
+        if target.starts_with(workspace) || workspace.starts_with(target) {
+            return Err(Error::refused(format!(
+                "refusing to mount '{}' because it overlaps the workspace '{}'",
+                target.display(),
+                workspace.display()
+            )));
+        }
+        if !targets.insert(target.clone()) {
+            return Err(Error::refused(format!(
+                "refusing to mount two sources at the same target '{}'",
+                target.display()
+            )));
+        }
+
+        mount.source = source;
+    }
+
+    mounts.sort_by(|left, right| {
+        left.target
+            .components()
+            .count()
+            .cmp(&right.target.components().count())
+            .then_with(|| left.target.cmp(&right.target))
+    });
+    Ok(())
+}
+
+fn is_clean_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
 }
 
 fn workspace_inside_system_error(workspace: &Path, root: &Path) -> Error {
@@ -542,5 +781,160 @@ mod tests {
         .expect("session should be built");
 
         assert_eq!(session.workspace(), fs::canonicalize(&workspace).unwrap());
+    }
+
+    #[test]
+    fn host_environment_capture_forwards_only_dsh_and_runtime_values() {
+        let values = BTreeMap::from([
+            ("HOME", "/home/test"),
+            ("PATH", "/usr/bin:/bin"),
+            ("XDG_STATE_HOME", "/home/test/.state"),
+            ("DSH_HOME", "/home/test/.dsh"),
+            ("DSH_AGENTS_HOME", "/home/test/.agents"),
+            ("DEEPSEEK_API_KEY", "secret-key"),
+            ("DEEPSEEK_BASE_URL", "https://api.invalid"),
+            ("HTTPS_PROXY", "http://proxy.invalid"),
+            ("http_proxy", "http://lower-proxy.invalid"),
+            ("NO_PROXY", "localhost"),
+            ("DEEPSEEK_SEARCH_BASE_URL", ""),
+            ("DSH_PERMISSION_MODE", "workspace-write"),
+            ("UNRELATED_TOKEN", "must-not-forward"),
+            ("AWS_SECRET_ACCESS_KEY", "must-not-forward"),
+        ]);
+        let host =
+            HostEnvironment::capture(|name| values.get(name).map(|value| OsString::from(*value)));
+
+        assert_eq!(host.home.as_deref(), Some(OsStr::new("/home/test")));
+        assert_eq!(host.path.as_deref(), Some(OsStr::new("/usr/bin:/bin")));
+        assert_eq!(
+            host.xdg_state_home.as_deref(),
+            Some(OsStr::new("/home/test/.state"))
+        );
+        assert_eq!(
+            host.dsh_home.as_deref(),
+            Some(OsStr::new("/home/test/.dsh"))
+        );
+        assert_eq!(
+            host.dsh_agents_home.as_deref(),
+            Some(OsStr::new("/home/test/.agents"))
+        );
+        assert_eq!(host.dsh_env.len(), 5);
+        assert_eq!(host.dsh_env.get("DEEPSEEK_API_KEY").unwrap(), "secret-key");
+        assert_eq!(
+            host.dsh_env.get("DEEPSEEK_BASE_URL").unwrap(),
+            "https://api.invalid"
+        );
+        assert_eq!(
+            host.dsh_env.get("HTTPS_PROXY").unwrap(),
+            "http://proxy.invalid"
+        );
+        assert_eq!(
+            host.dsh_env.get("http_proxy").unwrap(),
+            "http://lower-proxy.invalid"
+        );
+        assert_eq!(host.dsh_env.get("NO_PROXY").unwrap(), "localhost");
+        assert!(!host.dsh_env.contains_key("DEEPSEEK_SEARCH_BASE_URL"));
+        assert!(!host.dsh_env.contains_key("DSH_PERMISSION_MODE"));
+        assert!(!host.dsh_env.contains_key("UNRELATED_TOKEN"));
+        assert!(!host.dsh_env.contains_key("AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn resolved_session_merges_environment_and_orders_extra_mounts() {
+        let directory = TestDir::new("session-mounts");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let source_a = directory.dir("source-a");
+        let source_b = directory.dir("source-b");
+        let host = host_environment(&home);
+        let context = SessionContext::prepare(&workspace, &host, 1000).unwrap();
+
+        let parent = home.join("a");
+        let child = parent.join("b");
+        let mounts = vec![
+            BindMount::read_write(&source_b, &child),
+            BindMount::read_only(&source_a, &parent),
+        ];
+        let additions = BTreeMap::from([
+            ("DSH_HOME".to_owned(), home.join(".dsh").into_os_string()),
+            ("TERM".to_owned(), OsString::from("xterm-test")),
+        ]);
+        let session = context
+            .into_session(
+                vec![OsString::from("node"), OsString::from("entry.js")],
+                additions,
+                mounts,
+            )
+            .unwrap();
+
+        assert_eq!(
+            session
+                .mounts()
+                .iter()
+                .map(|m| m.target())
+                .collect::<Vec<_>>(),
+            vec![parent.as_path(), child.as_path()]
+        );
+        assert_eq!(session.mounts()[0].access(), MountAccess::ReadOnly);
+        assert_eq!(session.mounts()[1].access(), MountAccess::ReadWrite);
+        assert_eq!(
+            session.mounts()[0].source(),
+            fs::canonicalize(&source_a).unwrap()
+        );
+        assert_eq!(
+            session.mounts()[1].source(),
+            fs::canonicalize(&source_b).unwrap()
+        );
+        assert_eq!(session.environment().get("TERM").unwrap(), "xterm-test");
+        assert_eq!(
+            session.environment().get("DSH_HOME").unwrap(),
+            home.join(".dsh").as_os_str()
+        );
+        assert_eq!(session.environment().get("PATH").unwrap(), SANDBOX_PATH);
+        assert_eq!(session.command(), ["node", "entry.js"].map(OsString::from));
+    }
+
+    #[test]
+    fn mount_validation_rejects_home_workspace_and_source_escapes() {
+        let directory = TestDir::new("session-mount-guard");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let source = directory.dir("source");
+        let other_source = directory.dir("other-source");
+        let inside_workspace = workspace.join("inside");
+        fs::create_dir_all(&inside_workspace).unwrap();
+        let host = host_environment(&home);
+
+        let reject = |mounts: Vec<BindMount>| {
+            SessionContext::prepare(&workspace, &host, 1000)
+                .unwrap()
+                .into_session(vec![OsString::from("true")], BTreeMap::new(), mounts)
+                .is_err()
+        };
+
+        assert!(reject(vec![BindMount::read_only(&source, &home)]));
+        assert!(reject(vec![BindMount::read_only(
+            &source,
+            home.parent().unwrap()
+        )]));
+        assert!(reject(vec![BindMount::read_only(&source, &workspace)]));
+        assert!(reject(vec![BindMount::read_only(
+            &source,
+            inside_workspace
+        )]));
+        assert!(reject(vec![BindMount::read_only(&source, Path::new("/"))]));
+        assert!(reject(vec![BindMount::read_only("/", home.join("a"))]));
+        assert!(reject(vec![BindMount::read_only(
+            directory.path().join("missing"),
+            home.join("a")
+        )]));
+        assert!(reject(vec![
+            BindMount::read_only(&source, home.join("a")),
+            BindMount::read_only(&other_source, home.join("a"))
+        ]));
+        assert!(reject(vec![BindMount::read_only(
+            &source,
+            home.join("a/../b")
+        )]));
     }
 }

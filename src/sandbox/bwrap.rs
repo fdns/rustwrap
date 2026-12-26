@@ -1,6 +1,6 @@
 use crate::error::Error;
 use crate::sandbox::{PreparedLaunch, SandboxBackend};
-use crate::session::Session;
+use crate::session::{BindMount, MountAccess, Session};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -10,6 +10,9 @@ use std::process::Command;
 
 const BWRAP: &str = "bwrap";
 const MERGED_ROOTS: &[&str] = &["/bin", "/sbin", "/lib", "/lib64"];
+const MANAGED_ROOTS: &[&str] = &[
+    "/usr", "/etc", "/proc", "/dev", "/sys", "/bin", "/sbin", "/lib", "/lib64",
+];
 
 // The only /etc material copied into the synthetic root. These files are what
 // the dynamic loader, NSS/DNS, and a minimal shell need. Private key
@@ -98,6 +101,7 @@ impl SandboxBackend for BubblewrapBackend {
         command.arg("--tmpfs").arg("/tmp");
         command.arg("--tmpfs").arg(session.home());
         command.arg("--chmod").arg("0700").arg(session.home());
+        add_extra_mounts(&mut command, session)?;
         command
             .arg("--bind")
             .arg(session.workspace())
@@ -117,6 +121,60 @@ impl SandboxBackend for BubblewrapBackend {
 
         Ok(PreparedLaunch::new(command))
     }
+}
+
+fn add_extra_mounts(command: &mut Command, session: &Session) -> Result<(), Error> {
+    let mut mounts = session.mounts().to_vec();
+    mounts.sort_by(|left, right| {
+        left.target()
+            .components()
+            .count()
+            .cmp(&right.target().components().count())
+            .then_with(|| left.target().cmp(right.target()))
+    });
+
+    for mount in mounts {
+        validate_extra_mount_target(&mount, session)?;
+        let flag = match mount.access() {
+            MountAccess::ReadOnly => "--ro-bind",
+            MountAccess::ReadWrite => "--bind",
+        };
+        command.arg(flag).arg(mount.source()).arg(mount.target());
+    }
+    Ok(())
+}
+
+fn validate_extra_mount_target(mount: &BindMount, session: &Session) -> Result<(), Error> {
+    let target = mount.target();
+    // /tmp is a private tmpfs created before extra mounts. Bind mounts just
+    // below it are intentional, but replacing /tmp itself would expose a host
+    // directory as the sandbox temp directory.
+    if target == Path::new("/tmp") {
+        return Err(Error::backend(
+            "extra mount target '/tmp' would replace the private sandbox /tmp",
+        ));
+    }
+    for root in MANAGED_ROOTS {
+        let root = Path::new(root);
+        if target == root || target.starts_with(root) {
+            return Err(Error::backend(format!(
+                "extra mount target '{}' collides with the Bubblewrap-managed path '{}'",
+                target.display(),
+                root.display()
+            )));
+        }
+    }
+    if target == session.home()
+        || session.home().starts_with(target)
+        || target.starts_with(session.workspace())
+        || session.workspace().starts_with(target)
+    {
+        return Err(Error::backend(format!(
+            "extra mount target '{}' collides with the sandbox home or workspace",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 fn add_root_mounts(command: &mut Command) -> Result<(), Error> {
@@ -281,6 +339,7 @@ fn resolve_bwrap(path: Option<&OsStr>, workspace: &Path) -> Result<PathBuf, Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::SessionContext;
     use crate::test_support::{TestDir, host_environment};
     use std::collections::BTreeMap;
     use std::ffi::OsString;
@@ -300,6 +359,23 @@ mod tests {
             1000,
         )
         .expect("session should be built")
+    }
+
+    fn session_with_mounts(directory: &TestDir, mounts: Vec<BindMount>) -> Session {
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        SessionContext::prepare(&workspace, &host_environment(&home), 1000)
+            .expect("context should be built")
+            .into_session(
+                vec![
+                    OsString::from("sh"),
+                    OsString::from("-c"),
+                    OsString::from("true"),
+                ],
+                BTreeMap::new(),
+                mounts,
+            )
+            .expect("session with mounts should be built")
     }
 
     fn args(command: &Command) -> Vec<String> {
@@ -599,6 +675,73 @@ mod tests {
         fs::write(bin.join("bwrap"), "#!/bin/sh\n").unwrap();
         let path = env::join_paths([&bin]).unwrap();
         assert!(resolve_bwrap(Some(&path), &fs::canonicalize(&workspace).unwrap()).is_err());
+    }
+
+    #[test]
+    fn extra_mounts_are_ordered_between_home_and_workspace() {
+        let directory = TestDir::new("bwrap-extra-order");
+        let source_parent = directory.dir("source-parent");
+        let source_child = directory.dir("source-child");
+        let home = directory.dir("home");
+        let parent_target = home.join("a");
+        let child_target = parent_target.join("b");
+        let session = session_with_mounts(
+            &directory,
+            vec![
+                BindMount::read_write(&source_child, &child_target),
+                BindMount::read_only(&source_parent, &parent_target),
+            ],
+        );
+        let prepared = BubblewrapBackend::with_program("/test/bwrap")
+            .prepare(&session)
+            .expect("prepare should succeed");
+        let args = args(prepared.command());
+        let home = home.to_string_lossy().into_owned();
+        let workspace = session.workspace().to_string_lossy().into_owned();
+        let parent_target = parent_target.to_string_lossy().into_owned();
+        let child_target = child_target.to_string_lossy().into_owned();
+        let source_parent = fs::canonicalize(source_parent).unwrap();
+        let source_child = fs::canonicalize(source_child).unwrap();
+        let source_parent = source_parent.to_string_lossy().into_owned();
+        let source_child = source_child.to_string_lossy().into_owned();
+
+        let home_mount = sequence_position(&args, &["--tmpfs", &home]).unwrap();
+        let parent = sequence_position(&args, &["--ro-bind", &source_parent, &parent_target])
+            .expect("parent extra mount should be present");
+        let child = sequence_position(&args, &["--bind", &source_child, &child_target])
+            .expect("child extra mount should be present");
+        let workspace_bind = sequence_position(&args, &["--bind", &workspace, &workspace]).unwrap();
+        assert!(home_mount < parent);
+        assert!(parent < child);
+        assert!(child < workspace_bind);
+    }
+
+    #[test]
+    fn extra_mounts_may_not_overlay_bwrap_managed_roots() {
+        let directory = TestDir::new("bwrap-extra-guard");
+        let source = directory.dir("source");
+        let session = session_with_mounts(&directory, Vec::new());
+        for target in [
+            "/usr/local/extra",
+            "/etc/extra",
+            "/proc/extra",
+            "/dev/extra",
+            "/sys/extra",
+            "/tmp",
+        ] {
+            let mount = BindMount::read_only(&source, target);
+            assert!(
+                validate_extra_mount_target(&mount, &session).is_err(),
+                "{target} should not be a valid extra mount target"
+            );
+        }
+        let nested_tmp = BindMount::read_only(&source, "/tmp/runtime");
+        assert!(
+            validate_extra_mount_target(&nested_tmp, &session).is_ok(),
+            "nested mounts under the private tmpfs are intentional"
+        );
+        let inside_home = BindMount::read_only(&source, session.home().join("runtime"));
+        assert!(validate_extra_mount_target(&inside_home, &session).is_ok());
     }
 
     fn write_executable(path: &Path) {

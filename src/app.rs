@@ -1,8 +1,10 @@
-use crate::cli::{self, Parsed, RunCommand};
+use crate::agent;
+use crate::cli::{self, Parsed, RunCommand, Task};
 use crate::error::Error;
+use crate::host;
 use crate::launch;
 use crate::sandbox::{BackendRegistry, PreparedLaunch};
-use crate::session::{self, HostEnvironment, Session};
+use crate::session::{self, HostEnvironment, Session, SessionContext};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -48,7 +50,36 @@ pub fn prepare_run(
     let backend = registry
         .find(&run.sandbox)
         .ok_or_else(|| unknown_backend_error(&run.sandbox, registry))?;
-    let session = Session::prepare(run.command.clone(), cwd, host, euid)?;
+    match &run.task {
+        Task::Exec { command } => {
+            let session = Session::prepare(command.clone(), cwd, host, euid)?;
+            backend.prepare(&session)
+        }
+        Task::Dsh { args } => prepare_dsh(args, host, cwd, euid, backend),
+    }
+}
+
+fn prepare_dsh(
+    args: &[OsString],
+    host: &HostEnvironment,
+    cwd: &Path,
+    euid: u32,
+    backend: &dyn crate::sandbox::SandboxBackend,
+) -> Result<PreparedLaunch, Error> {
+    let context = SessionContext::prepare(cwd, host, euid)?;
+    let plan = agent::dsh::plan(args, &context, host);
+    let (dsh_args, plan_environment, state_home) = plan.into_parts();
+
+    let runtime = host::dsh::resolve_runtime(host, &context)?;
+    let (mut command, runtime_environment, mut mounts) = runtime.into_parts();
+    let state = host::state::prepare_dsh_state(host, &context, &state_home)?;
+
+    command.extend(dsh_args);
+    let mut environment = plan_environment;
+    environment.extend(runtime_environment);
+    mounts.push(state.into_mount());
+
+    let session = context.into_session(command, environment, mounts)?;
     backend.prepare(&session)
 }
 
