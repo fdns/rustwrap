@@ -1,0 +1,217 @@
+use crate::cli::{self, Parsed, RunCommand};
+use crate::error::Error;
+use crate::launch;
+use crate::sandbox::{BackendRegistry, PreparedLaunch};
+use crate::session::{self, HostEnvironment, Session};
+use std::ffi::OsString;
+use std::path::Path;
+
+/// Run rustwrap from process arguments.
+///
+/// Help and version requests return normally. A command invocation replaces
+/// the current process using the selected backend's prepared launch.
+pub fn run<I>(args: I) -> Result<(), Error>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    match cli::parse(args)? {
+        Parsed::Help => {
+            print!("{}", cli::HELP);
+            Ok(())
+        }
+        Parsed::Version => {
+            println!("rustwrap {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Parsed::Run(run) => {
+            let host = HostEnvironment::from_process();
+            let cwd = std::env::current_dir().map_err(|error| {
+                Error::refused(format!("cannot determine the current directory: {error}"))
+            })?;
+            let registry = BackendRegistry::builtin();
+            let prepared = prepare_run(&run, &host, &cwd, session::current_euid(), &registry)?;
+            launch::exec(prepared)
+        }
+    }
+}
+
+/// Select a backend, build the session, and prepare the launch without
+/// executing it. This is the orchestration seam used by both production and
+/// tests.
+pub fn prepare_run(
+    run: &RunCommand,
+    host: &HostEnvironment,
+    cwd: &Path,
+    euid: u32,
+    registry: &BackendRegistry,
+) -> Result<PreparedLaunch, Error> {
+    let backend = registry
+        .find(&run.sandbox)
+        .ok_or_else(|| unknown_backend_error(&run.sandbox, registry))?;
+    let session = Session::prepare(run.command.clone(), cwd, host, euid)?;
+    backend.prepare(&session)
+}
+
+fn unknown_backend_error(name: &str, registry: &BackendRegistry) -> Error {
+    let available = registry.names();
+    let available = if available.is_empty() {
+        "none".to_owned()
+    } else {
+        available.join(", ")
+    };
+    Error::usage(format!(
+        "unknown sandbox backend '{name}' (available: {available})"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::SandboxBackend;
+    use crate::test_support::{TestDir, host_environment};
+    use std::cell::RefCell;
+    use std::process::Command;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct RecordingBackend {
+        name: &'static str,
+        sessions: Rc<RefCell<Vec<Session>>>,
+    }
+
+    impl SandboxBackend for RecordingBackend {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn prepare(&self, session: &Session) -> Result<PreparedLaunch, Error> {
+            self.sessions.borrow_mut().push(session.clone());
+            let mut command = Command::new("recording-backend");
+            command.args(session.command());
+            Ok(PreparedLaunch::new(command))
+        }
+    }
+
+    fn parsed(args: &[&str]) -> Parsed {
+        cli::parse(args.iter().map(OsString::from)).expect("arguments should parse")
+    }
+
+    #[test]
+    fn orchestration_uses_the_selected_backend_and_prepared_command() {
+        let directory = TestDir::new("app-orchestration");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let sessions = Rc::new(RefCell::new(Vec::new()));
+        let backend = RecordingBackend {
+            name: "bwrap",
+            sessions: Rc::clone(&sessions),
+        };
+        let registry = BackendRegistry::new(vec![Box::new(backend)]);
+        let Parsed::Run(run) = parsed(&["rustwrap", "exec", "--", "printf", "%s", "hello world"])
+        else {
+            panic!("expected a run invocation");
+        };
+
+        let prepared = prepare_run(&run, &host_environment(&home), &workspace, 1000, &registry)
+            .expect("orchestration should succeed");
+
+        let recorded = sessions.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].command(),
+            ["printf", "%s", "hello world"].map(OsString::from)
+        );
+        assert_eq!(
+            recorded[0].environment().get("PATH").unwrap(),
+            session::SANDBOX_PATH
+        );
+        assert_eq!(prepared.command().get_program(), "recording-backend");
+        assert_eq!(
+            prepared
+                .command()
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["printf", "%s", "hello world"]
+        );
+    }
+
+    #[test]
+    fn orchestration_selects_backends_by_name() {
+        let directory = TestDir::new("app-backend-selection");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let first = Rc::new(RefCell::new(Vec::new()));
+        let second = Rc::new(RefCell::new(Vec::new()));
+        let registry = BackendRegistry::new(vec![
+            Box::new(RecordingBackend {
+                name: "bwrap",
+                sessions: Rc::clone(&first),
+            }),
+            Box::new(RecordingBackend {
+                name: "other",
+                sessions: Rc::clone(&second),
+            }),
+        ]);
+        let Parsed::Run(run) = parsed(&["rustwrap", "--sandbox", "other", "exec", "true"]) else {
+            panic!("expected a run invocation");
+        };
+
+        prepare_run(&run, &host_environment(&home), &workspace, 1000, &registry)
+            .expect("selected backend should prepare");
+        assert!(first.borrow().is_empty());
+        assert_eq!(second.borrow().len(), 1);
+    }
+
+    #[test]
+    fn unknown_backend_is_rejected_before_the_backend_runs() {
+        let directory = TestDir::new("app-unknown-backend");
+        let home = directory.dir("home");
+        let workspace = directory.dir("workspace");
+        let sessions = Rc::new(RefCell::new(Vec::new()));
+        let registry = BackendRegistry::new(vec![Box::new(RecordingBackend {
+            name: "bwrap",
+            sessions: Rc::clone(&sessions),
+        })]);
+        let Parsed::Run(run) = parsed(&[
+            "rustwrap",
+            "--sandbox",
+            "docker",
+            "exec",
+            "sh",
+            "-c",
+            "exit 99",
+        ]) else {
+            panic!("expected a run invocation");
+        };
+
+        let error = prepare_run(&run, &host_environment(&home), &workspace, 1000, &registry)
+            .expect_err("unknown backend should be rejected");
+        assert!(error.is_usage());
+        assert!(
+            error
+                .to_string()
+                .contains("unknown sandbox backend 'docker'")
+        );
+        assert!(sessions.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_guard_failure_never_reaches_the_backend() {
+        let directory = TestDir::new("app-guard");
+        let home = directory.dir("home");
+        let sessions = Rc::new(RefCell::new(Vec::new()));
+        let registry = BackendRegistry::new(vec![Box::new(RecordingBackend {
+            name: "bwrap",
+            sessions: Rc::clone(&sessions),
+        })]);
+        let Parsed::Run(run) = parsed(&["rustwrap", "exec", "true"]) else {
+            panic!("expected a run invocation");
+        };
+
+        let error = prepare_run(&run, &host_environment(&home), &home, 1000, &registry)
+            .expect_err("using HOME as the workspace should fail");
+        assert!(error.to_string().contains("home directory"));
+        assert!(sessions.borrow().is_empty());
+    }
+}
