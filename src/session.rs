@@ -609,10 +609,36 @@ fn validate_mounts(workspace: &Path, home: &Path, mounts: &mut [BindMount]) -> R
                         target.display()
                     )));
                 }
+                if mount.source != *target {
+                    return Err(Error::refused(format!(
+                        "display socket must be exposed at its original path (source '{}', target \
+                         '{}')",
+                        mount.source.display(),
+                        target.display(),
+                    )));
+                }
+                if !is_display_socket_path(&mount.source) || !is_display_socket_path(target) {
+                    return Err(Error::refused(format!(
+                        "socket mount '{}' is not an X11 or Wayland display socket path",
+                        target.display()
+                    )));
+                }
                 if !metadata.file_type().is_socket() {
                     return Err(Error::refused(format!(
                         "socket mount source '{}' is not a Unix socket",
                         source.display()
+                    )));
+                }
+                let original_metadata = fs::symlink_metadata(&mount.source).map_err(|error| {
+                    Error::refused(format!(
+                        "cannot inspect socket mount source '{}': {error}",
+                        mount.source.display()
+                    ))
+                })?;
+                if !original_metadata.file_type().is_socket() {
+                    return Err(Error::refused(format!(
+                        "socket mount source '{}' must itself be a Unix socket, not a symlink",
+                        mount.source.display()
                     )));
                 }
                 if target == Path::new("/tmp")
@@ -622,12 +648,6 @@ fn validate_mounts(workspace: &Path, home: &Path, mounts: &mut [BindMount]) -> R
                 {
                     return Err(Error::refused(format!(
                         "socket mount target '{}' is not an approved display socket path",
-                        target.display()
-                    )));
-                }
-                if target_is_non_socket_or_missing(target)? {
-                    return Err(Error::refused(format!(
-                        "socket mount target '{}' is a directory or non-socket file on the host",
                         target.display()
                     )));
                 }
@@ -656,7 +676,13 @@ fn validate_mounts(workspace: &Path, home: &Path, mounts: &mut [BindMount]) -> R
             }
         }
 
-        mount.source = source;
+        mount.source = if mount.kind == MountKind::Socket {
+            // Keep the original display path for backends to re-check; the
+            // canonical source is only used for validation above.
+            mount.target.clone()
+        } else {
+            source
+        };
     }
 
     mounts.sort_by(|left, right| {
@@ -702,15 +728,23 @@ fn has_numeric_suffix(value: &str, prefix: &str) -> bool {
     })
 }
 
-fn target_is_non_socket_or_missing(target: &Path) -> Result<bool, Error> {
-    match fs::symlink_metadata(target) {
-        Ok(metadata) => Ok(!metadata.file_type().is_socket()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(Error::refused(format!(
-            "cannot inspect display socket target '{}': {error}",
-            target.display()
-        ))),
+/// The only socket shapes graphics provisioning may expose. X11 sockets use
+/// the fixed `/tmp/.X11-unix/X<digits>` naming. Wayland sockets must use the
+/// conventional `wayland-<nonempty>` basename, even when WAYLAND_DISPLAY is an
+/// absolute path. Custom Wayland names are deliberately unsupported because
+/// the wrapper cannot distinguish them from arbitrary runtime-service sockets.
+pub(crate) fn is_display_socket_path(path: &Path) -> bool {
+    if !is_clean_absolute(path) {
+        return false;
     }
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if path.parent() == Some(Path::new("/tmp/.X11-unix")) && has_numeric_suffix(name, "X") {
+        return true;
+    }
+    name.strip_prefix("wayland-")
+        .is_some_and(|suffix| !suffix.is_empty())
 }
 
 fn is_clean_absolute(path: &Path) -> bool {
@@ -1182,14 +1216,21 @@ mod tests {
 
     #[test]
     fn typed_graphics_mounts_are_checked_by_source_and_target() {
+        use std::os::unix::fs::symlink;
         use std::os::unix::net::UnixListener;
 
         let directory = TestDir::new("session-graphics-mounts");
         let home = directory.dir("home");
         let workspace = directory.dir("workspace");
         let host = host_environment(&home);
-        let socket_path = directory.path().join("display.sock");
+        let socket_path = directory.path().join("wayland-test");
         let _listener = UnixListener::bind(&socket_path).unwrap();
+        let docker_socket = directory.path().join("docker.sock");
+        let _docker_listener = UnixListener::bind(&docker_socket).unwrap();
+        let regular_file = directory.path().join("wayland-regular");
+        fs::write(&regular_file, "not a socket").unwrap();
+        let socket_link = directory.path().join("wayland-link");
+        symlink(&socket_path, &socket_link).unwrap();
 
         let accepts = |mount: BindMount| {
             SessionContext::prepare(&workspace, &host, 1000)
@@ -1214,9 +1255,12 @@ mod tests {
             BindMount::device("/dev/null", "/dev/dri"),
             BindMount::device("/dev/null", "/dev/null"),
             BindMount::device("/etc/hosts", "/dev/dri/card0"),
+            BindMount::socket(&docker_socket, &docker_socket),
+            BindMount::socket(&regular_file, &regular_file),
+            BindMount::socket(&socket_link, &socket_link),
             BindMount::socket(&socket_path, Path::new("/run")),
             BindMount::socket(&socket_path, Path::new("/dev/shm/socket")),
-            BindMount::socket("/etc/hosts", "/tmp/.X11-unix/X9"),
+            BindMount::socket(&socket_path, Path::new("/tmp/.X11-unix/X9")),
             BindMount::kernel_read_only("/etc", "/sys"),
             BindMount::kernel_read_only("/sys", "/sys/class"),
         ] {
@@ -1239,6 +1283,40 @@ mod tests {
             rejected.is_err(),
             "read-only device mounts must be rejected"
         );
+    }
+
+    #[test]
+    fn display_socket_paths_are_limited_to_conventional_display_names() {
+        for path in [
+            "/tmp/.X11-unix/X0",
+            "/tmp/.X11-unix/X123",
+            "/run/user/1000/wayland-0",
+            "/run/user/1000/wayland-test",
+            "/tmp/wayland-custom",
+        ] {
+            assert!(
+                is_display_socket_path(Path::new(path)),
+                "{path} should be a display socket path"
+            );
+        }
+        for path in [
+            "/run/docker.sock",
+            "/run/user/1000/docker.sock",
+            "/run/user/1000/ssh-agent.sock",
+            "/run/user/1000/bus",
+            "/run/user/1000/pipewire-0",
+            "/run/user/1000/custom-display",
+            "/run/user/1000/wayland-",
+            "/run/user/1000/wayland-1/../wayland-2",
+            "/tmp/.X11-unix/X",
+            "/tmp/.X11-unix/Xabc",
+            "wayland-1",
+        ] {
+            assert!(
+                !is_display_socket_path(Path::new(path)),
+                "{path} should not be a display socket path"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::error::Error;
 use crate::session::{
-    BindMount, HostEnvironment, IpcPolicy, SessionContext, is_graphics_device_target,
+    BindMount, HostEnvironment, IpcPolicy, SessionContext, is_display_socket_path,
+    is_graphics_device_target,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -109,6 +110,12 @@ fn plan(inventory: Inventory) -> Result<GraphicsProvision, Error> {
 
     let mut shared_ipc = false;
     if let Some(x11) = &inventory.x11 {
+        if is_forbidden_display_socket(&x11.socket) || !is_display_socket_path(&x11.socket) {
+            return Err(Error::backend(format!(
+                "refusing to expose X11 socket '{}': not an approved display socket path",
+                x11.socket.display()
+            )));
+        }
         mounts.push(BindMount::socket(&x11.socket, &x11.socket));
         if let Some(authority) = &x11.authority {
             mounts.push(BindMount::read_only(authority, authority));
@@ -122,6 +129,13 @@ fn plan(inventory: Inventory) -> Result<GraphicsProvision, Error> {
     }
 
     if let Some(wayland) = &inventory.wayland {
+        if is_forbidden_display_socket(&wayland.socket) || !is_display_socket_path(&wayland.socket)
+        {
+            return Err(Error::backend(format!(
+                "refusing to expose Wayland socket '{}': not an approved display socket path",
+                wayland.socket.display()
+            )));
+        }
         mounts.push(BindMount::socket(&wayland.socket, &wayland.socket));
         environment.insert("WAYLAND_DISPLAY".to_owned(), wayland.display.clone());
         if let Some(runtime_dir) = &wayland.runtime_dir {
@@ -437,6 +451,14 @@ fn scan_wayland(host: &HostEnvironment, warnings: &mut Vec<String>) -> Option<Wa
         ));
         return None;
     }
+    if !is_display_socket_path(&socket) {
+        warnings.push(format!(
+            "WAYLAND_DISPLAY resolves to '{}', which is not a Wayland display socket name \
+             (expected a basename like 'wayland-0'); it will not be exposed",
+            socket.display()
+        ));
+        return None;
+    }
     if !is_unix_socket(&socket) {
         warnings.push(format!(
             "WAYLAND_DISPLAY is set, but '{}' is not an available Unix socket",
@@ -748,6 +770,59 @@ mod tests {
     }
 
     #[test]
+    fn inventory_plan_refuses_non_display_socket_resources() {
+        let bad_wayland = Inventory {
+            wayland: Some(WaylandResource {
+                display: OsString::from("docker.sock"),
+                socket: PathBuf::from("/run/docker.sock"),
+                runtime_dir: Some(PathBuf::from("/run")),
+            }),
+            ..Inventory::default()
+        };
+        let error = plan(bad_wayland).err().expect("bad Wayland socket");
+        assert!(
+            error
+                .to_string()
+                .contains("not an approved display socket path"),
+            "{error}"
+        );
+
+        let bad_x11 = Inventory {
+            x11: Some(X11Resource {
+                display: OsString::from(":0"),
+                socket: PathBuf::from("/run/user/1000/X0"),
+                authority: None,
+            }),
+            ..Inventory::default()
+        };
+        let error = plan(bad_x11).err().expect("bad X11 socket");
+        assert!(
+            error
+                .to_string()
+                .contains("not an approved display socket path"),
+            "{error}"
+        );
+
+        let blocked_runtime_socket = Inventory {
+            wayland: Some(WaylandResource {
+                display: OsString::from("wayland-1"),
+                socket: PathBuf::from("/run/dbus/wayland-1"),
+                runtime_dir: None,
+            }),
+            ..Inventory::default()
+        };
+        let error = plan(blocked_runtime_socket)
+            .err()
+            .expect("blocked runtime socket");
+        assert!(
+            error
+                .to_string()
+                .contains("not an approved display socket path"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn plans_never_expose_broad_device_or_runtime_trees() {
         let inventory = Inventory {
             gpu_devices: inventory_with_gpu().gpu_devices,
@@ -808,7 +883,7 @@ mod tests {
         assert_eq!(socket, runtime.join("wayland-1"));
         assert_eq!(env_runtime.as_deref(), Some(runtime));
 
-        let absolute = Path::new("/tmp/custom-wayland");
+        let absolute = Path::new("/tmp/wayland-custom");
         let (socket, env_runtime) =
             resolve_wayland_display(absolute.as_os_str(), Some(runtime)).unwrap();
         assert_eq!(socket, absolute);
@@ -818,6 +893,70 @@ mod tests {
         assert!(resolve_wayland_display(OsStr::new("../wayland-1"), Some(runtime)).is_err());
         assert!(resolve_wayland_display(OsStr::new("sub/wayland-1"), Some(runtime)).is_err());
         assert!(resolve_wayland_display(OsStr::new("/tmp/../run/wayland"), Some(runtime)).is_err());
+    }
+
+    #[test]
+    fn wayland_selection_requires_a_display_shaped_socket_name() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = TestDir::new("graphics-wayland-names");
+        let home = directory.dir("home");
+        let runtime = directory.dir("runtime");
+        let names = [
+            "docker.sock",
+            "ssh-agent.sock",
+            "custom-display",
+            "wayland-test",
+        ];
+        let _listeners: Vec<UnixListener> = names
+            .iter()
+            .map(|name| UnixListener::bind(runtime.join(name)).unwrap())
+            .collect();
+
+        let mut host = host_environment(&home);
+        host.xdg_runtime_dir = Some(runtime.clone().into_os_string());
+
+        for name in ["docker.sock", "ssh-agent.sock", "custom-display"] {
+            host.wayland_display = Some(OsString::from(name));
+            let mut warnings = Vec::new();
+            assert!(
+                scan_wayland(&host, &mut warnings).is_none(),
+                "WAYLAND_DISPLAY={name} must be refused"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("not a Wayland display socket name")),
+                "missing non-display warning for {name}: {warnings:?}"
+            );
+
+            host.wayland_display = Some(runtime.join(name).into_os_string());
+            let mut warnings = Vec::new();
+            assert!(
+                scan_wayland(&host, &mut warnings).is_none(),
+                "absolute WAYLAND_DISPLAY for {name} must be refused"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("not a Wayland display socket name")),
+                "missing absolute non-display warning for {name}: {warnings:?}"
+            );
+        }
+
+        host.wayland_display = Some(OsString::from("wayland-test"));
+        let mut warnings = Vec::new();
+        let selected =
+            scan_wayland(&host, &mut warnings).expect("wayland-test is a display socket");
+        assert_eq!(selected.socket, runtime.join("wayland-test"));
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        host.wayland_display = Some(runtime.join("wayland-test").into_os_string());
+        let mut warnings = Vec::new();
+        let selected = scan_wayland(&host, &mut warnings)
+            .expect("absolute wayland-test remains a supported display socket");
+        assert_eq!(selected.socket, runtime.join("wayland-test"));
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     }
 
     #[test]

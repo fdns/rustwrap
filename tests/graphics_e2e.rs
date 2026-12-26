@@ -172,3 +172,57 @@ test -z "${DISPLAY:-}"
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn wayland_display_pointing_at_docker_socket_is_not_exposed() {
+    if !bwrap_usable() {
+        eprintln!("skipping Docker-socket rejection test: Bubblewrap is unavailable");
+        return;
+    }
+    let environment = TestEnv::new("docker-socket");
+    let docker_socket = environment.runtime.join("docker.sock");
+    let _docker_listener =
+        UnixListener::bind(&docker_socket).expect("bind unrelated runtime socket");
+    let marker = environment.workspace.join("launched");
+    let script = r#"
+set -eu
+test ! -S "$1"
+test -z "${WAYLAND_DISPLAY:-}"
+test -z "${XDG_RUNTIME_DIR:-}"
+printf launched > "$2"
+"#;
+    let output = environment
+        .command(&[
+            "--graphics",
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            script,
+            "sh",
+            environment.path(&docker_socket),
+            environment.path(&marker),
+        ])
+        .env("WAYLAND_DISPLAY", "docker.sock")
+        .output()
+        .expect("run rustwrap with a non-display WAYLAND_DISPLAY");
+
+    if output.status.success() {
+        // A host with real GPU nodes may still launch a GPU-only session;
+        // the unrelated socket and its environment must remain absent.
+        assert!(
+            marker.is_file(),
+            "the command did not run despite reporting success"
+        );
+    } else {
+        assert!(
+            !marker.exists(),
+            "the command ran even though the non-display socket could not be exposed"
+        );
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("cannot expose host graphics"),
+            "unexpected failure for a rejected WAYLAND_DISPLAY: {diagnostic}"
+        );
+    }
+}

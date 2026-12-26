@@ -2,7 +2,7 @@ use crate::error::Error;
 use crate::sandbox::{PreparedLaunch, SandboxBackend};
 use crate::session::{
     BindMount, IpcPolicy, MountAccess, MountKind, SANDBOX_RESERVED_ROOTS, Session,
-    is_graphics_device_target,
+    is_display_socket_path, is_graphics_device_target,
 };
 use std::env;
 use std::ffi::OsStr;
@@ -176,7 +176,24 @@ fn validate_extra_mount_target(mount: &BindMount, session: &Session) -> Result<(
                 target.display(),
             )));
         }
-        MountKind::Path | MountKind::Socket => {}
+        MountKind::Socket => {
+            if !is_display_socket_path(mount.source()) || !is_display_socket_path(target) {
+                return Err(Error::backend(format!(
+                    "socket mount '{}' -> '{}' is not an X11 or Wayland display socket path",
+                    mount.source().display(),
+                    target.display()
+                )));
+            }
+            if mount.source() != target {
+                return Err(Error::backend(format!(
+                    "display socket must be exposed at its original path (source '{}', target \
+                     '{}')",
+                    mount.source().display(),
+                    target.display(),
+                )));
+            }
+        }
+        MountKind::Path => {}
     }
     // /tmp is a private tmpfs created before extra mounts. Bind mounts just
     // below it are intentional, but replacing /tmp itself would expose a host
@@ -822,7 +839,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         let directory = TestDir::new("bwrap-graphics-mounts");
-        let socket_path = directory.path().join("display.sock");
+        let socket_path = directory.path().join("wayland-test");
         let _listener = UnixListener::bind(&socket_path).unwrap();
         let session = session_with_mounts(
             &directory,
@@ -838,13 +855,11 @@ mod tests {
         let args = args(prepared.command());
 
         assert!(sequence_position(&args, &["--dev-bind", "/dev/null", "/dev/dri/card0"]).is_some());
-        let socket_source = fs::canonicalize(&socket_path).unwrap();
-        let socket_source = socket_source.to_string_lossy();
-        let socket_target = socket_path.to_string_lossy();
+        let socket_path = socket_path.to_string_lossy();
         assert!(
             sequence_position(
                 &args,
-                &["--ro-bind", socket_source.as_ref(), socket_target.as_ref()]
+                &["--ro-bind", socket_path.as_ref(), socket_path.as_ref()]
             )
             .is_some()
         );
@@ -887,6 +902,26 @@ mod tests {
                 "ordinary path target {target} over sysfs should be refused"
             );
         }
+        for target in [
+            "/run/docker.sock",
+            "/run/user/1000/ssh-agent.sock",
+            "/run/user/1000/custom-display",
+        ] {
+            let socket = BindMount::socket(target, target);
+            assert!(
+                validate_extra_mount_target(&socket, &session).is_err(),
+                "non-display socket target {target} should be refused"
+            );
+        }
+        for target in ["/tmp/.X11-unix/X0", "/run/user/1000/wayland-1"] {
+            let socket = BindMount::socket(target, target);
+            assert!(
+                validate_extra_mount_target(&socket, &session).is_ok(),
+                "display socket target {target} should be accepted"
+            );
+        }
+        let relocated = BindMount::socket("/run/user/1000/wayland-1", "/run/user/1000/wayland-2");
+        assert!(validate_extra_mount_target(&relocated, &session).is_err());
         let socket = BindMount::socket("/tmp/source", "/dev/sock");
         assert!(validate_extra_mount_target(&socket, &session).is_err());
         let widened_sysfs = BindMount::kernel_read_only("/tmp/source", "/sys");
