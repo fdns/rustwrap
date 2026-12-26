@@ -108,7 +108,7 @@ This disables DSH's own command sandbox and its approval gating (as composed by 
 
 Only a small set of host environment variables is forwarded to DSH: `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_SEARCH_BASE_URL`, `DEEPSEEK_SEARCH_API_KEY`, and standard proxy variables. The sandbox's base environment is rebuilt rather than inherited. Provider credentials stored in DSH's credentials file are covered by the seeded DSH home; unrelated host environment variables are not passed.
 
-DSH plugin management is not part of the supported setup. The Web profile initializes without pnpm or network access, but custom plugin packages and custom profile definitions are not seeded into the private DSH home. A copied Web profile patch that references an unavailable external plugin may fail; resetting the private home gives DSH a fresh shipped profile.
+DSH plugin management is not part of the supported setup. The Web profile initializes without pnpm or network access, but custom plugin packages and custom profile definitions are not seeded into the private DSH home. The host's home-level and Web-profile `cordis.patch.yml` files are copied, so a patch that references an unavailable external plugin may fail. Resetting the private home re-seeds those host patches as well; to start with the shipped Web profile, remove or fix them before the first run or before reseeding.
 
 ## Private DSH state
 
@@ -151,7 +151,7 @@ Only first-time seeding is locked. Do not run multiple DSH sessions for the same
 
 ## Rust, Cargo, and Git
 
-When Cargo is available on the host, rustwrap exposes the Rust toolchain to both DSH and `exec`. `cargo`, `rustc`, rustfmt, and clippy are available on the sandbox `PATH`, and compile/test artifacts naturally land in the workspace's `target/`.
+When Cargo is available on the host, rustwrap exposes the Rust toolchain to both DSH and `exec`. The host's `cargo` and `rustc`, plus installed Cargo components such as rustfmt and clippy, are available on the sandbox `PATH`; compile/test artifacts naturally land in the workspace's `target/`.
 
 - The active Cargo home (`CARGO_HOME`, or `~/.cargo` by default) is mounted **read-write**. Cargo can reuse and update its caches and configuration. This includes the Cargo configuration, registry credentials, and Cargo's binary directory — see the warning below.
 - `RUSTUP_HOME` and the toolchains it contains are mounted read-only. Normal Cargo/Rustc use works; `rustup update`, target installation, and component installation fail cleanly.
@@ -228,7 +228,7 @@ If you need to contain actively hostile code against kernel, network, or credent
 - No network isolation, traffic filtering, or port forwarding.
 - No CPU, memory, or I/O quotas.
 - DSH has no terminal UI in the tested releases. rustwrap does not parse DSH output or open a browser.
-- Browser cookies and third-party DSH plugin packages are not seeded. A custom host Web profile that references unavailable plugins may need a reset to a fresh profile.
+- Browser cookies and third-party DSH plugin packages are not seeded. A host home-level or Web-profile `cordis.patch.yml` that references an unavailable plugin may fail to load; resetting the private home re-seeds the same host patches, so fix or remove them before reseeding.
 - SSH agents, Git credential stores, and other push credentials are not exposed. Authenticated Git pushes may fail from inside the sandbox.
 - Graphics are limited to local X11/Wayland sockets, selected GPU nodes, and Xauthority. Audio, portals, D-Bus, PipeWire, remote displays, a software/virtual display, and custom Wayland socket names outside the `wayland-*` convention are not supported.
 - There is no configuration file, no arbitrary bind-mount option, no switch to disable automatic Rust provisioning, and no per-workspace lock for the lifetime of a session. Only first-time DSH seeding is locked.
@@ -241,7 +241,7 @@ If you need to contain actively hostile code against kernel, network, or credent
 - **`dsh` or `node` cannot be found** — install DSH and Node for the same user so they resolve from the host `PATH`. rustwrap does not use `npx` to install them.
 - **Node compatibility error** — use a Node version that satisfies the installed DSH's `engines.node` requirement.
 - **DSH Web starts but the browser cannot connect** — open the exact URL printed for that process. It must be reachable on the host's loopback interface; rustwrap does not create a tunnel for remote machines. A user-supplied `--port` must be free.
-- **DSH starts signed out or with an old profile** — the private DSH home is seeded once. Sign in inside the sandbox's Web UI or reset that workspace's private state as described under [Private DSH state](#private-dsh-state). A custom/profile-patch or plugin failure may also be resolved by resetting to a fresh seeded home.
+- **DSH starts signed out or with an old profile** — the private DSH home is seeded once. Sign in inside the sandbox's Web UI or reset that workspace's private state as described under [Private DSH state](#private-dsh-state). A reset discards sandbox-side changes but re-seeds the host's copied profile patches and credentials, so a host patch or plugin conflict needs the host patch fixed or removed, not just a reset.
 - **Headless exits with an authentication/configuration error** — set `DEEPSEEK_API_KEY` in the environment that launches rustwrap. The seeded Web/account login is not used by the shipped headless profile.
 - **A Rust warning appears** — rustwrap continues without Rust or with a non-persistent Cargo home. Install a complete host Rustup/Cargo toolchain if you need Cargo builds inside.
 - **`rustup` cannot install or update components** — Rustup and toolchains are intentionally read-only inside the sandbox. Update them on the host.
